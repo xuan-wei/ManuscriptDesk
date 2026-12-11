@@ -20,7 +20,7 @@ from manuscript_desk.schema import create_database
 from manuscript_desk.secrets_store import SecretStore
 from manuscript_desk.security import hash_password
 from manuscript_desk.web import create_app
-from manuscript_desk.webui import _time_ago, normalize_shortcut_base_url
+from manuscript_desk.webui import _time_ago, _update_status_view, normalize_shortcut_base_url
 
 KEY = b"k" * 32
 RATE_KEY = b"r" * 32
@@ -1545,3 +1545,19 @@ def test_journey_management_all_members_deep_links_and_append(tmp_path):
     assert client.delete(f"/api/journeys/{journey['id']}", headers={"X-CSRF-Token": csrf}).status_code == 200
     assert repo.hidden_ids(owner) == {"MS2"}
     assert len(repo.latest_manuscripts(owner, visibility="all")) == 6
+
+
+def test_update_status_explains_persistence_conflict_without_raw_details():
+    status = _update_status_view(
+        {
+            "id": 1,
+            "status": "failed",
+            "result": "failed",
+            "summary": {"error_code": "persistence_conflict", "raw_exception": "PRIVATE-SQL-DETAIL"},
+        }
+    )
+    assert status["error_code"] == "persistence_conflict"
+    assert status["message"] == "期刊数据保存冲突，本次更新未保存，原有数据已保留。"
+    assert "PRIVATE" not in str(status)
+    script = (Path(__file__).parents[1] / "src/manuscript_desk/static/automation.js").read_text()
+    assert "persistence_conflict: '期刊数据保存冲突，本次更新未保存，原有数据已保留'" in script

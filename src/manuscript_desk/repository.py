@@ -11,6 +11,7 @@ from .schema import assert_schema, connect
 from .security import normalize_email, normalize_username, token_hash
 from .submission_dates import annotate_submission_date, submission_order_key
 from .timezones import DEFAULT_TIMEZONE, validate_timezone
+from .tracking_models import unique_manuscript_snapshots
 
 
 def require_owner(owner_user_id: int) -> int:
@@ -25,6 +26,7 @@ def _safe_tracking_error(value: object) -> str:
         "browser_timeout": "browser_timeout",
         "credentials_unavailable": "credentials_unavailable",
         "empty_result_anomaly": "empty_result_anomaly",
+        "persistence_conflict": "persistence_conflict",
         "provider_login_failed": "provider_login_failed",
         "provider_unavailable": "provider_unavailable",
         "unsafe_provider_redirect": "unsafe_provider_redirect",
@@ -400,9 +402,7 @@ class Repository:
             outcome = "anomalous_empty"
         if outcome in {"anomalous_empty", "failed"}:
             manuscripts = []
-        for record in manuscripts:
-            if not isinstance(record, dict) or not record.get("original_id") or not record.get("manuscript_id"):
-                raise ValueError("invalid manuscript result")
+        manuscripts = unique_manuscript_snapshots(manuscripts)
 
         with self.connection(immediate=True) as conn:
             config = conn.execute(

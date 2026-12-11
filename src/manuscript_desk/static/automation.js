@@ -64,6 +64,7 @@ const errorLabels = {
   provider_unavailable: '期刊网站暂时不可用',
   unsafe_provider_redirect: '检测到异常跳转，已中止',
   tracking_failed: '期刊页面处理失败',
+  persistence_conflict: '期刊数据保存冲突，本次更新未保存，原有数据已保留',
   automation_failed: '任务执行失败',
   email_delivery_failed: '邮件发送失败',
   personal_smtp_unavailable: '个人 SMTP 不可用',

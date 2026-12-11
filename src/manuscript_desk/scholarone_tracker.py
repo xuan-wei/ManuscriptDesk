@@ -20,6 +20,7 @@ from .tracking_models import (
     ProviderLoginError,
     ProviderUnavailableError,
     raise_if_browser_tab_crashed,
+    unique_manuscript_snapshots,
 )
 from .tracking_policy import classify_status, extract_original_id_and_version
 
@@ -809,45 +810,42 @@ class ScholarOneTracker:
         if not self.navigate_to_author_dashboard():
             raise ProviderUnavailableError()
 
-        manuscripts = []
-        decisions_manuscripts = self.get_manuscripts_submitted_by_me()
-        for manuscript in decisions_manuscripts:
-            manuscript.author_role = "primary"
-        manuscripts.extend(decisions_manuscripts)
-
-        coauthor_manuscripts = self.get_manuscripts_submitted_by_coauthors()
-        for manuscript in coauthor_manuscripts:
-            manuscript.author_role = "coauthor"
-        manuscripts.extend(coauthor_manuscripts)
-
         snapshots = []
-        for manuscript in manuscripts:
-            source_original_id, version_number = extract_original_id_and_version(manuscript.manuscript_id, "scholarone")
-            status, detail = classify_status(manuscript.status, "scholarone")
-            snapshots.append(
-                {
-                    "provider": "scholarone",
-                    "journal_config_id": config.get("id"),
-                    "journal": config["journal_name"],
-                    "manuscript_id": manuscript.manuscript_id,
-                    "original_id": source_original_id,
-                    "source_original_id": source_original_id,
-                    "version_number": version_number,
-                    "title": manuscript.title,
-                    "author_role": manuscript.author_role,
-                    "authorship": "",
-                    "status_text": manuscript.status_text,
-                    "status": status,
-                    "detailed_status": detail,
-                    "SE_or_DE": manuscript.SE_or_DE,
-                    "submitted_date": manuscript.submitted_date,
-                    "decision_date": manuscript.decision_date,
-                    "status_date": "",
-                    "final_disposition": "",
-                    "workflow_folder": "",
-                }
-            )
-        return snapshots
+        # Snapshot primary rows before opening the coauthor list. First occurrence
+        # wins, including when both lists contain the same manuscript object.
+        for role, fetch_rows in (
+            ("primary", self.get_manuscripts_submitted_by_me),
+            ("coauthor", self.get_manuscripts_submitted_by_coauthors),
+        ):
+            for manuscript in fetch_rows():
+                source_original_id, version_number = extract_original_id_and_version(
+                    manuscript.manuscript_id, "scholarone"
+                )
+                status, detail = classify_status(manuscript.status, "scholarone")
+                snapshots.append(
+                    {
+                        "provider": "scholarone",
+                        "journal_config_id": config.get("id"),
+                        "journal": config["journal_name"],
+                        "manuscript_id": manuscript.manuscript_id,
+                        "original_id": source_original_id,
+                        "source_original_id": source_original_id,
+                        "version_number": version_number,
+                        "title": manuscript.title,
+                        "author_role": role,
+                        "authorship": "",
+                        "status_text": manuscript.status_text,
+                        "status": status,
+                        "detailed_status": detail,
+                        "SE_or_DE": manuscript.SE_or_DE,
+                        "submitted_date": manuscript.submitted_date,
+                        "decision_date": manuscript.decision_date,
+                        "status_date": "",
+                        "final_disposition": "",
+                        "workflow_folder": "",
+                    }
+                )
+        return unique_manuscript_snapshots(snapshots)
 
     def close(self):
         """关闭浏览器"""

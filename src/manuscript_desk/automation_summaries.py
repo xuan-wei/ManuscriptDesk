@@ -25,6 +25,7 @@ _ERROR_CODES = {
     "empty_result_anomaly",
     "no_enabled_journals",
     "personal_smtp_unavailable",
+    "persistence_conflict",
     "provider_login_failed",
     "provider_unavailable",
     "system_smtp_unavailable",

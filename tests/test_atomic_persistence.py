@@ -1,3 +1,4 @@
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -83,4 +84,69 @@ def test_journal_persistence_rejects_cross_tenant_config(tmp_path):
     with pytest.raises(LookupError):
         repository.persist_journal_result(
             other, config_id, {"outcome": "complete", "manuscripts": [manuscript("FOREIGN")]}
+        )
+
+
+def test_journal_batch_deduplicates_but_preserves_revisions_and_history(tmp_path):
+    repo, owner, config_id = setup_repo(tmp_path)
+    first = dict(manuscript("PAPER"), recorded_at="2026-01-01 00:00:00")
+    revision = dict(first, manuscript_id="PAPER.R1", version_number=2)
+    assert (
+        repo.persist_journal_result(
+            owner,
+            config_id,
+            {
+                "outcome": "complete",
+                "manuscripts": [first, dict(first, title="Duplicate"), revision],
+            },
+        )
+        == 2
+    )
+    assert (
+        repo.persist_journal_result(
+            owner,
+            config_id,
+            {
+                "outcome": "complete",
+                "manuscripts": [dict(first, recorded_at="2026-01-02 00:00:00")],
+            },
+        )
+        == 1
+    )
+    with repo.connection() as conn:
+        rows = conn.execute("SELECT manuscript_id,title FROM manuscript_records ORDER BY id").fetchall()
+        logs = conn.execute("SELECT manuscripts_found FROM query_logs ORDER BY id").fetchall()
+    assert [r["manuscript_id"] for r in rows] == ["PAPER", "PAPER.R1", "PAPER"]
+    assert rows[0]["title"] == first["title"]
+    assert [r[0] for r in logs] == [2, 1]
+
+
+def test_real_constraint_failure_rolls_back_entire_journal_batch(tmp_path):
+    repo, owner, config_id = setup_repo(tmp_path)
+    existing = dict(manuscript("EXISTING"), recorded_at="2026-01-01 00:00:00")
+    repo.save_manuscript(owner, config_id, existing)
+    with pytest.raises(sqlite3.IntegrityError):
+        repo.persist_journal_result(
+            owner,
+            config_id,
+            {
+                "outcome": "complete",
+                "manuscripts": [manuscript("GOOD"), existing],
+            },
+        )
+    with repo.connection() as conn:
+        assert conn.execute("SELECT count(*) FROM manuscript_records").fetchone()[0] == 1
+        assert conn.execute("SELECT count(*) FROM query_logs").fetchone()[0] == 0
+
+
+def test_duplicate_validation_is_not_skipped(tmp_path):
+    repo, owner, config_id = setup_repo(tmp_path)
+    with pytest.raises(ValueError, match="invalid manuscript result"):
+        repo.persist_journal_result(
+            owner,
+            config_id,
+            {
+                "outcome": "complete",
+                "manuscripts": [manuscript("GOOD"), {"original_id": "GOOD", "manuscript_id": []}],
+            },
         )

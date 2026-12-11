@@ -111,6 +111,7 @@ _UPDATE_MESSAGES = {
     "unsafe_provider_redirect": "期刊页面跳转到了不受信任的地址，本次更新已停止。",
     "empty_result_anomaly": "期刊返回了异常的空结果，原有稿件数据已保留。",
     "tracking_failed": "期刊数据更新失败，请稍后重试或联系管理员。",
+    "persistence_conflict": "期刊数据保存冲突，本次更新未保存，原有数据已保留。",
     "automation_failed": "后台更新任务失败，请稍后重试或联系管理员。",
 }
 

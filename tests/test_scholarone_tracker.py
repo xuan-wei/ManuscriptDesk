@@ -3,7 +3,7 @@ from selenium.common.exceptions import WebDriverException
 
 from manuscript_desk.credentials import Credentials
 from manuscript_desk.provider_origins import UnsafeNavigationError
-from manuscript_desk.scholarone_tracker import ScholarOneTracker
+from manuscript_desk.scholarone_tracker import ManuscriptStatus, ScholarOneTracker
 from manuscript_desk.tracking_models import BrowserTabCrashedError, ProviderLoginError
 
 
@@ -105,3 +105,41 @@ def test_fetch_uses_typed_safe_login_error(monkeypatch):
             {"journal_url": "https://mc.manuscriptcentral.com/JOURNAL", "journal_name": "Journal"},
             Credentials("user", "secret"),
         )
+
+
+def test_fetch_deduplicates_overlapping_lists_without_mutating_roles(monkeypatch):
+    tracker = tracker_with_driver(FakeDriver())
+    monkeypatch.setattr(tracker, "login_to_journal", lambda *_args: True)
+    monkeypatch.setattr(tracker, "navigate_to_author_dashboard", lambda: True)
+
+    def row(identifier, title):
+        return ManuscriptStatus(
+            journal="Journal",
+            manuscript_id=identifier,
+            title=title,
+            submitted_date="01-Jan-2026",
+            decision_date="",
+            status_text="Under Review",
+            status="Under Review",
+            SE_or_DE="Editor",
+            author_role="unchanged",
+        )
+
+    shared = row("PAPER", "Primary title")
+    revision = row("PAPER.R1", "Revision title")
+    coauthor = row("OTHER", "Coauthor title")
+    monkeypatch.setattr(tracker, "get_manuscripts_submitted_by_me", lambda: [shared, shared, revision])
+    monkeypatch.setattr(
+        tracker,
+        "get_manuscripts_submitted_by_coauthors",
+        lambda: [shared, row("PAPER", "Duplicate title"), coauthor, coauthor],
+    )
+    snapshots = tracker.fetch(
+        {"journal_url": "https://mc.manuscriptcentral.com/JOURNAL", "journal_name": "Journal"},
+        Credentials("user", "secret"),
+    )
+    assert [s["manuscript_id"] for s in snapshots] == ["PAPER", "PAPER.R1", "OTHER"]
+    assert [s["author_role"] for s in snapshots] == ["primary", "primary", "coauthor"]
+    assert snapshots[0]["title"] == "Primary title"
+    assert snapshots[1]["original_id"] == snapshots[0]["original_id"]
+    assert shared.author_role == revision.author_role == coauthor.author_role == "unchanged"

@@ -1,5 +1,6 @@
 import logging
 import os
+import sqlite3
 import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -15,6 +16,7 @@ from .tracking_models import (
     SafeTrackingError,
     TrackingErrorCode,
     is_browser_tab_crash,
+    unique_manuscript_snapshots,
 )
 
 logger = logging.getLogger(__name__)
@@ -76,6 +78,16 @@ def _tracking_diagnostic_code(exc: Exception) -> str:
     return ""
 
 
+def _integrity_category(exc: sqlite3.IntegrityError) -> str:
+    return {
+        "SQLITE_CONSTRAINT_UNIQUE": "unique",
+        "SQLITE_CONSTRAINT_PRIMARYKEY": "unique",
+        "SQLITE_CONSTRAINT_FOREIGNKEY": "foreign_key",
+        "SQLITE_CONSTRAINT_NOTNULL": "not_null",
+        "SQLITE_CONSTRAINT_CHECK": "check",
+    }.get(getattr(exc, "sqlite_errorname", None), "other_integrity")
+
+
 def _configured_max_workers(value: int | None) -> int:
     if value is None:
         raw = os.environ.get("MANUSCRIPT_DESK_MAX_BROWSER_WORKERS", "2").strip()
@@ -122,7 +134,7 @@ class TrackingService:
             tracker = None
             try:
                 tracker = self.provider_factory(provider, headless)
-                manuscripts = tracker.fetch(safe, credentials)
+                manuscripts = unique_manuscript_snapshots(tracker.fetch(safe, credentials))
                 return JournalTrackResult(
                     safe.get("journal_name") or "",
                     provider,
@@ -221,8 +233,35 @@ class TrackingService:
             }
             for future in as_completed(futures):
                 result = future.result()
+                config = futures[future]
+                try:
+                    self._persist(context, config, result)
+                except sqlite3.IntegrityError as exc:
+                    # The journal transaction has rolled back. Keep collecting
+                    # other journals rather than losing their completed results.
+                    logger.error(
+                        "tenant %s journal %s persistence failed: code=persistence_conflict category=%s",
+                        context.owner_user_id,
+                        config["id"],
+                        _integrity_category(exc),
+                    )
+                    result = JournalTrackResult(
+                        config.get("journal_name") or "",
+                        config.get("provider") or "scholarone",
+                        config["id"],
+                        False,
+                        error_code=TrackingErrorCode.PERSISTENCE_CONFLICT.value,
+                        elapsed_seconds=result.get("elapsed_seconds", 0.0),
+                    ).to_dict()
+                    try:
+                        self._persist(context, config, result)
+                    except (sqlite3.IntegrityError, LookupError):
+                        logger.error(
+                            "tenant %s journal %s persistence failure log unavailable",
+                            context.owner_user_id,
+                            config["id"],
+                        )
                 results.append(result)
-                self._persist(context, futures[future], result)
         successful = sum(bool(result.get("success")) for result in results)
         attempted = len(results)
         failed = attempted - successful

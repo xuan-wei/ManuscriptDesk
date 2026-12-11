@@ -1,5 +1,6 @@
 import hashlib
 import json
+import sqlite3
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -1054,3 +1055,127 @@ def test_ack_token_cannot_cross_tenant(tmp_path):
     assert repo.consume_ack_token(bob, raw) is None
     assert repo.consume_ack_token(alice, raw) == {"acknowledged": 1, "skipped_newer": 0}
     assert repo.consume_ack_token(alice, raw) is None
+
+
+def test_persistence_conflict_isolated_and_projected_safely(tmp_path, caplog):
+    repo, secrets, alice, _ = setup(tmp_path)
+    bad = config(repo, secrets, alice, "Bad Journal")
+    good = config(repo, secrets, alice, "Good Journal")
+    existing = {
+        "original_id": "OLD",
+        "manuscript_id": "OLD",
+        "title": "Preserved",
+        "recorded_at": "2026-01-01 00:00:00",
+    }
+    repo.save_manuscript(alice, bad, existing)
+    trackers = []
+
+    class Provider:
+        def __init__(self):
+            self.closed = False
+            trackers.append(self)
+
+        def fetch(self, cfg, credentials):
+            if cfg["id"] == bad:
+                return [
+                    {"original_id": "ROLLBACK", "manuscript_id": "ROLLBACK", "title": "Not committed"},
+                    dict(existing, title="Not overwritten"),
+                ]
+            row = {"original_id": "GOOD", "manuscript_id": "GOOD", "title": "Committed"}
+            return [row, dict(row, title="Duplicate")]
+
+        def close(self):
+            self.closed = True
+
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    request = repo.enqueue_run(alice, "update", now.isoformat(), requested_by_user_id=alice)["request"]
+    claimed = repo.claim_next_run(alice, "worker", now=now)
+    run_id = repo.start_claimed_run(alice, claimed["id"], "worker")
+    service = TrackingService(repo, secrets, max_workers=1, provider_factory=lambda *_: Provider())
+    result = service.track_journals(TenantRunContext(alice, alice))
+    assert result["result"] == "partial"
+    assert (result["attempted_journals"], result["successful_journals"], result["failed_journals"]) == (2, 1, 1)
+    assert result["total_manuscripts"] == 1
+    failure = next(r for r in result["journal_results"] if r["journal_config_id"] == bad)
+    assert failure["error_code"] == "persistence_conflict"
+    assert not failure["success"] and failure["manuscripts"] == [] and failure["manuscripts_found"] == 0
+    assert failure["error_message"] == failure["diagnostic_code"] == ""
+    assert len(trackers) == 2 and all(t.closed for t in trackers)
+    with repo.connection() as conn:
+        rows = conn.execute("SELECT manuscript_id,title FROM manuscript_records ORDER BY id").fetchall()
+        logs = conn.execute("SELECT success,manuscripts_found,error_message FROM query_logs ORDER BY id").fetchall()
+    assert [tuple(r) for r in rows] == [("OLD", "Preserved"), ("GOOD", "Committed")]
+    assert len(logs) == 2
+    assert [dict(r) for r in logs if not r["success"]] == [
+        {"success": 0, "manuscripts_found": 0, "error_message": "persistence_conflict"}
+    ]
+    repo.finish_run(alice, run_id, "partial", result)
+    summary = repo.get_run_request(alice, request["id"])["summary"]
+    assert summary["failures"] == [{"code": "persistence_conflict", "journal_name": "Bad Journal"}]
+    assert summary["total_manuscripts"] == 1
+    assert "persistence_conflict" in caplog.text
+    assert "UNIQUE constraint" not in caplog.text and "ROLLBACK" not in caplog.text
+    assert "test-password" not in caplog.text and "Not overwritten" not in caplog.text
+
+
+@pytest.mark.parametrize("secondary", [None, sqlite3.IntegrityError, LookupError])
+def test_all_persistence_conflicts_stay_failed_even_if_failure_log_unavailable(
+    tmp_path, monkeypatch, caplog, secondary
+):
+    repo, secrets, alice, _ = setup(tmp_path)
+    config(repo, secrets, alice, "Journal")
+    calls = []
+    real_persist = repo.persist_journal_result
+
+    def persist(owner, config_id, result):
+        calls.append(result)
+        if result["success"]:
+            raise sqlite3.IntegrityError("PRIVATE-DATABASE-DETAIL")
+        if secondary:
+            raise secondary("PRIVATE-SECONDARY-DETAIL")
+        return real_persist(owner, config_id, result)
+
+    monkeypatch.setattr(repo, "persist_journal_result", persist)
+    result = TrackingService(repo, secrets, provider_factory=lambda *_: FakeProvider()).track_journals(
+        TenantRunContext(alice, alice)
+    )
+    assert result["result"] == "failed" and result["successful_journals"] == 0
+    assert result["total_manuscripts"] == 0 and result["failed_journals"] == 1
+    assert len(calls) == 2 and calls[1]["outcome"] == "failed"
+    assert "category=other_integrity" in caplog.text
+    assert "PRIVATE" not in caplog.text
+
+
+@pytest.mark.parametrize("fail_success_write", [True, False])
+def test_operational_error_is_not_hidden_as_a_conflict(tmp_path, monkeypatch, fail_success_write):
+    repo, secrets, alice, _ = setup(tmp_path)
+    config(repo, secrets, alice, "Journal")
+
+    def persist(owner, config_id, result):
+        if result["success"] and not fail_success_write:
+            raise sqlite3.IntegrityError("synthetic")
+        raise sqlite3.OperationalError("synthetic database failure")
+
+    monkeypatch.setattr(repo, "persist_journal_result", persist)
+    with pytest.raises(sqlite3.OperationalError):
+        TrackingService(repo, secrets, provider_factory=lambda *_: FakeProvider()).track_journals(
+            TenantRunContext(alice, alice)
+        )
+
+
+@pytest.mark.parametrize(
+    "name,expected",
+    [
+        ("SQLITE_CONSTRAINT_UNIQUE", "unique"),
+        ("SQLITE_CONSTRAINT_FOREIGNKEY", "foreign_key"),
+        ("SQLITE_CONSTRAINT_NOTNULL", "not_null"),
+        ("SQLITE_CONSTRAINT_CHECK", "check"),
+        ("PRIVATE-SQL-TEXT", "other_integrity"),
+    ],
+)
+def test_integrity_diagnostic_uses_only_fixed_categories(name, expected):
+    from manuscript_desk.tracking_service import _integrity_category
+
+    error = sqlite3.IntegrityError("PRIVATE")
+    error.sqlite_errorname = name
+    assert _integrity_category(error) == expected

@@ -14,6 +14,7 @@ class TrackingErrorCode(str, Enum):
     PROVIDER_UNAVAILABLE = "provider_unavailable"
     UNSAFE_PROVIDER_REDIRECT = "unsafe_provider_redirect"
     TRACKING_FAILED = "tracking_failed"
+    PERSISTENCE_CONFLICT = "persistence_conflict"
 
 
 # Fixed, non-sensitive troubleshooting categories. These never carry provider
@@ -128,6 +129,19 @@ class ManuscriptSnapshot:
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+
+def unique_manuscript_snapshots(records: list[dict]) -> list[dict]:
+    """Validate a journal batch and retain its first observation of each revision."""
+    unique = {}
+    for record in records:
+        if not isinstance(record, dict) or any(
+            not isinstance(record.get(key), str) or not record[key].strip() for key in ("original_id", "manuscript_id")
+        ):
+            raise ValueError("invalid manuscript result")
+        key = (record["original_id"], record["manuscript_id"])
+        unique.setdefault(key, record)
+    return list(unique.values())
 
 
 @dataclass

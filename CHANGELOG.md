@@ -20,6 +20,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Deduplicate overlapping ScholarOne primary/coauthor snapshots while preserving revisions and primary-author metadata; validate and deduplicate journal batches before persistence.
+- Isolate journal persistence conflicts after transaction rollback so other journal results still save; expose a fixed safe failure reason instead of aborting the entire update with a generic background error.
 - Manuscript cards now show the initial submission date under “首次提交” instead of the latest revision's submission date for papers with multiple rounds.
 
 ### Changed
