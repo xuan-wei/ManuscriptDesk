@@ -1179,3 +1179,67 @@ def test_integrity_diagnostic_uses_only_fixed_categories(name, expected):
     error = sqlite3.IntegrityError("PRIVATE")
     error.sqlite_errorname = name
     assert _integrity_category(error) == expected
+
+
+@pytest.mark.parametrize("include_good", [False, True])
+def test_empty_provider_result_is_failure_not_success(tmp_path, include_good):
+    repo, secrets, alice, _ = setup(tmp_path)
+    empty = config(repo, secrets, alice, "Empty Journal")
+    repo.save_manuscript(alice, empty, {"original_id": "OLD", "manuscript_id": "OLD", "title": "Preserved"})
+    if include_good:
+        config(repo, secrets, alice, "Good Journal")
+    closed = []
+
+    class Provider(FakeProvider):
+        def fetch(self, cfg, credentials):
+            return [] if cfg["id"] == empty else super().fetch(cfg, credentials)
+
+        def close(self):
+            closed.append(True)
+
+    result = TrackingService(repo, secrets, provider_factory=lambda *_: Provider()).track_journals(
+        TenantRunContext(alice, alice)
+    )
+    assert result["result"] == ("partial" if include_good else "failed")
+    assert result["failed_journals"] == 1
+    assert result["successful_journals"] == int(include_good)
+    assert result["total_manuscripts"] == int(include_good)
+    assert result["error"] == "empty_result_anomaly"
+    assert len(closed) == 1 + int(include_good)
+    assert any(row["original_id"] == "OLD" for row in repo.latest_manuscripts(alice))
+    with repo.connection() as conn:
+        log = conn.execute(
+            "SELECT success,error_message FROM query_logs WHERE journal_config_id=?", (empty,)
+        ).fetchone()
+    assert dict(log) == {"success": 0, "error_message": "empty_result_anomaly"}
+
+
+def test_config_deleted_during_tracking_does_not_discard_other_results(tmp_path, caplog):
+    repo, secrets, alice, _ = setup(tmp_path)
+    deleted = config(repo, secrets, alice, "Deleted Journal")
+    config(repo, secrets, alice, "Good Journal")
+    closed = []
+
+    class Provider(FakeProvider):
+        def fetch(self, cfg, credentials):
+            if cfg["id"] == deleted:
+                with repo.connection() as conn:
+                    conn.execute("DELETE FROM journal_configs WHERE id=? AND owner_user_id=?", (deleted, alice))
+            return super().fetch(cfg, credentials)
+
+        def close(self):
+            closed.append(True)
+
+    result = TrackingService(repo, secrets, max_workers=1, provider_factory=lambda *_: Provider()).track_journals(
+        TenantRunContext(alice, alice)
+    )
+    assert result["result"] == "partial"
+    assert result["successful_journals"] == result["failed_journals"] == 1
+    assert result["total_manuscripts"] == 1
+    assert result["error"] == "persistence_conflict"
+    assert [row["title"] for row in repo.latest_manuscripts(alice)] == ["Good Journal"]
+    assert len(closed) == 2
+    assert "category=config_unavailable" in caplog.text
+    assert "test-password" not in caplog.text
+    with repo.connection() as conn:
+        assert conn.execute("SELECT count(*) FROM query_logs").fetchone()[0] == 1

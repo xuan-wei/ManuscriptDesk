@@ -139,8 +139,9 @@ class TrackingService:
                     safe.get("journal_name") or "",
                     provider,
                     safe.get("id"),
-                    True,
+                    bool(manuscripts),
                     manuscripts,
+                    error_code="" if manuscripts else TrackingErrorCode.EMPTY_RESULT_ANOMALY.value,
                     elapsed_seconds=time.monotonic() - started,
                 ).to_dict()
             except Exception as exc:
@@ -236,14 +237,14 @@ class TrackingService:
                 config = futures[future]
                 try:
                     self._persist(context, config, result)
-                except sqlite3.IntegrityError as exc:
+                except (sqlite3.IntegrityError, LookupError) as exc:
                     # The journal transaction has rolled back. Keep collecting
                     # other journals rather than losing their completed results.
                     logger.error(
                         "tenant %s journal %s persistence failed: code=persistence_conflict category=%s",
                         context.owner_user_id,
                         config["id"],
-                        _integrity_category(exc),
+                        _integrity_category(exc) if isinstance(exc, sqlite3.IntegrityError) else "config_unavailable",
                     )
                     result = JournalTrackResult(
                         config.get("journal_name") or "",
