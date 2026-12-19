@@ -107,6 +107,46 @@ def test_fetch_uses_typed_safe_login_error(monkeypatch):
         )
 
 
+@pytest.mark.parametrize("landing", ["Submitted Manuscripts", "Manuscripts with Decisions"])
+def test_primary_dashboard_collects_both_queues(monkeypatch, landing):
+    class Link:
+        def __init__(self, text):
+            self.text = text
+
+        def is_displayed(self):
+            return True
+
+        def get_attribute(self, name):
+            return None
+
+    class Dashboard:
+        current_url = "https://mc.manuscriptcentral.com/demo"
+        page_source = "authorDashboardQueue Submitted Manuscripts Manuscripts with Decisions"
+        table = Link(landing)
+
+        def find_elements(self, by, selector):
+            if selector == "authorDashboardQueue":
+                return [self.table]
+            if selector.startswith("//a["):
+                return [
+                    Link(label)
+                    for label in ("Submitted Manuscripts", "Manuscripts with Decisions")
+                    if label in selector
+                ]
+            return [self.table] if selector == "h1, h2, h3" else []
+
+        def execute_script(self, script, link):
+            self.table = Link(link.text)
+
+    driver = Dashboard()
+    tracker = tracker_with_driver(driver)
+    monkeypatch.setattr(tracker, "_parse_manuscripts_table", lambda submitted_by_me: [driver.table.text])
+    assert sorted(tracker.get_manuscripts_submitted_by_me()) == ["Manuscripts with Decisions", "Submitted Manuscripts"]
+    driver.current_url = "https://evil.example.test/"
+    with pytest.raises(UnsafeNavigationError):
+        tracker.get_manuscripts_submitted_by_me()
+
+
 def test_fetch_deduplicates_overlapping_lists_without_mutating_roles(monkeypatch):
     tracker = tracker_with_driver(FakeDriver())
     monkeypatch.setattr(tracker, "login_to_journal", lambda *_args: True)
@@ -143,3 +183,27 @@ def test_fetch_deduplicates_overlapping_lists_without_mutating_roles(monkeypatch
     assert snapshots[0]["title"] == "Primary title"
     assert snapshots[1]["original_id"] == snapshots[0]["original_id"]
     assert shared.author_role == revision.author_role == coauthor.author_role == "unchanged"
+
+
+@pytest.mark.parametrize(
+    "raw,expected", [("Awaiting Reviewer Score(s)", ""), ("Major Revision (24-Oct-2026)", "24-Oct-2026")]
+)
+def test_parenthesis_is_not_necessarily_a_decision_date(raw, expected):
+    class Cell:
+        def __init__(self, label, text):
+            self.label, self.text = label, text
+
+        def get_attribute(self, name):
+            return self.label if name == "data-label" else ""
+
+        def find_elements(self, *args):
+            return []
+
+    class Row:
+        def find_elements(self, *args):
+            return [Cell("ID", "TEST"), Cell("Title", "Test"), Cell("Status", raw)]
+
+    record = tracker_with_driver(FakeDriver())._parse_manuscript_row_simple(Row(), True)
+    assert record.decision_date == expected
+    if expected:
+        assert record.status == "Major Revision"

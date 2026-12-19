@@ -26,13 +26,29 @@ def extract_original_id_and_version(manuscript_id: str, provider: str = "scholar
     return manuscript_id, 1
 
 
+TRANSFERRED = "Submission Transferred"
+
+
+def is_transferred(detail: str) -> bool:
+    return " ".join((detail or "").split()).casefold() == TRANSFERRED.casefold()
+
+
+def status_pair(status: str, detail: str) -> tuple[str, str]:
+    # Older snapshots and acknowledgements stored the same transfer under Under Review.
+    return ("Reject", TRANSFERRED) if is_transferred(detail) else (status, detail)
+
+
 def classify_status(status: str, provider: str = "scholarone", final_disposition: str = "") -> tuple[str, str]:
     current = (status or "").strip()
     current_lower = current.lower()
+    if is_transferred(current):
+        return "Reject", TRANSFERRED
 
     if provider == "editorial_manager":
         disposition = (final_disposition or "").strip()
         disposition_lower = disposition.lower()
+        if not current and disposition_lower in {"transfer", "transferred"}:
+            return "Reject", TRANSFERRED
         if "accept" in disposition_lower or "completed - accept" in current_lower:
             return "Accept", current or "Completed - Accept"
         if "reject and resubmit" in disposition_lower or "reject and resubmit" in current_lower:

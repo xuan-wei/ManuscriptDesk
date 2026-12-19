@@ -527,6 +527,7 @@ def test_save_manuscript_persists_provider_metadata_and_recovers_current_version
 
     current = repo.latest_manuscripts(owner)[0]
     assert current["submitted_date"] == "21-Aug-2026"
+    assert current["latest_submitted_date"] == "21-Aug-2026"
     with repo.connection() as conn:
         persisted = conn.execute(
             "SELECT * FROM manuscript_records WHERE owner_user_id=? AND original_id=? ORDER BY id LIMIT 1",
@@ -568,6 +569,7 @@ def test_first_submitted_date_uses_initial_version(tmp_path):
     # initial submission, not the newest revision's submission date.
     assert current["manuscript_id"] == "REVPAPER.R2"
     assert current["submitted_date"] == "01-Dec-2023"
+    assert current["latest_submitted_date"] == "01-Jul-2025"
 
 
 def test_current_status_age_uses_current_version_occurrence_and_semantic_date(tmp_path):
@@ -980,3 +982,120 @@ def test_submission_date_parser_formats_unknowns_and_timezone_order():
         {"original_id": "B", "submitted_date": "2024-04-04T00:00:00Z"},
     ]
     assert [item["original_id"] for item in sorted(rows, key=submission_order_key)] == ["B", "A"]
+
+
+def test_invalid_decision_falls_back_only_for_initial_review_per_version(tmp_path):
+    repo = make_repo(tmp_path)
+    owner = add_user(repo, "test@example.test")
+    config = add_config(repo, owner, "Journal")
+    base = dict(
+        original_id="P",
+        manuscript_id="P",
+        status="Under Review",
+        detailed_status="Awaiting Reviewer Score",
+        submitted_date="24-Oct-2026",
+        decision_date="s",
+    )
+
+    def observe(when, **fields):
+        repo.save_manuscript(owner, config, dict(base, recorded_at=when, **fields))
+        return repo.latest_manuscripts(owner)[0]
+
+    initial = observe("2026-12-10 01:00:00")
+    assert initial["status_pair_first_seen_at"] == "24-Oct-2026" and initial["decision_date"] == ""
+    assert initial["status_date_source"] == "submission"
+    assert observe("2026-12-11 08:00:00")["status_pair_first_seen_at"] == "24-Oct-2026"
+    observed = observe("2026-12-12 08:00:00", detailed_status="Awaiting AE Recommendation")
+    assert (
+        observed["status_pair_first_seen_at"] == "2026-12-12 08:00:00" and observed["status_date_source"] == "observed"
+    )
+    assert observe("2026-12-13 12:00:00")["status_pair_first_seen_at"] == "2026-12-13 12:00:00"
+    revised = observe("2026-12-17 02:00:00", version_number=2, manuscript_id="P.R1", submitted_date="Dec 16, 2026")
+    assert revised["status_pair_first_seen_at"] == "Dec 16, 2026" and revised["submitted_date"] == "24-Oct-2026"
+    valid = observe(
+        "2026-12-18 14:00:00",
+        version_number=2,
+        manuscript_id="P.R1",
+        detailed_status="Awaiting Editor",
+        status_date="Dec 17, 2026",
+    )
+    assert valid["status_pair_first_seen_at"] == "Dec 17, 2026" and valid["status_date_source"] == "status"
+    assert repo.manuscript_history(owner, "P")[0]["decision_date"] == ""
+
+
+def test_transferred_history_acks_and_working_scope(tmp_path):
+    from manuscript_desk.editorial_manager_tracker import EditorialManagerTracker
+    from manuscript_desk.repository import manuscript_fingerprint
+    from manuscript_desk.tracking_policy import classify_status
+
+    repo = make_repo(tmp_path)
+    owner = add_user(repo, "test@example.test")
+    config = add_config(repo, owner, "Journal")
+    prior = dict(
+        original_id="T",
+        manuscript_id="T",
+        status="Under Review",
+        detailed_status="Submission Transferred",
+        provider="editorial_manager",
+        final_disposition="Transfer",
+        decision_date="Nov 28, 2023",
+    )
+    repo.save_manuscript(owner, config, dict(prior, recorded_at="2026-09-03 10:00:00"))
+    row = repo.latest_manuscripts(owner)[0]
+    assert row["status"] == "Reject" and row["detailed_status"] == "Submission Transferred"
+    assert repo.changed_status_ids(owner) == {"T"} and repo.statistics(owner)["ongoing"] == 0
+    assert not repo.working_update_target(owner)["enabled_journal_config_ids"]
+    assert not repo.email_items(owner, "working")
+    repo.acknowledge(owner, "T")
+    assert not repo.changed_status_ids(owner) and not repo.unread_status_ids(owner)
+    assert EditorialManagerTracker.normalize_status("Submission Transferred", "Transfer") == (
+        "Reject",
+        "Submission Transferred",
+    )
+    assert classify_status("submission transferred", "editorial_manager") == ("Reject", "Submission Transferred")
+    assert classify_status("Under Review", "editorial_manager")[0] == "Under Review"
+    repo.save_manuscript(owner, config, dict(prior, status="Reject", recorded_at="2026-12-19 10:00:00"))
+    assert not repo.changed_status_ids(owner) and not repo.unread_status_ids(owner)
+    assert len(repo.manuscript_history(owner, "T")) == 1
+    assert repo.latest_manuscripts(owner)[0]["status_pair_first_seen_at"] == "Nov 28, 2023"
+    assert manuscript_fingerprint(prior) == manuscript_fingerprint(dict(prior, status="Reject"))
+    with repo.connection() as conn:
+        assert (
+            conn.execute("select status from manuscript_records order by id asc limit 1").fetchone()[0]
+            == "Under Review"
+        )
+
+
+def test_missing_in_latest_success_is_per_config_and_not_a_status_change(tmp_path):
+    repo = make_repo(tmp_path)
+    owner = add_user(repo, "test@example.test")
+    config = add_config(repo, owner, "Journal")
+    second = add_config(repo, owner, "Second")
+    add_manuscript(repo, owner, config, "Test")
+    repo.acknowledge(owner, "COLLIDING-ID")
+    repo.log_query(owner, second, "Second", "scholarone", True, 2)
+    repo.log_query(owner, config, "Journal", "scholarone", False, 0)
+
+    def item():
+        return repo.manuscript_cards(owner)[0]["representative"]
+
+    assert not item()["missing_in_latest_query"]
+    repo.log_query(owner, config, "Journal", "scholarone", True, 4)
+    with repo.connection() as conn:
+        conn.execute(
+            "update query_logs set query_time='2026-09-04 12:00:00' where journal_config_id=? and success=1", (config,)
+        )
+    assert item()["missing_in_latest_query"] and item()["recorded_at"] == "2026-08-30 10:00:00"
+    assert not repo.changed_status_ids(owner)
+    repo.save_manuscript(
+        owner,
+        config,
+        dict(
+            original_id="COLLIDING-ID",
+            manuscript_id="COLLIDING-ID",
+            status="Under Review",
+            detailed_status="Under Review",
+            recorded_at="2026-09-04 12:00:00",
+        ),
+    )
+    assert not item()["missing_in_latest_query"]

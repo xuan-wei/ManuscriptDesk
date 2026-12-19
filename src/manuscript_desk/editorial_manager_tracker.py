@@ -17,6 +17,7 @@ from .tracking_models import (
     TrackingDiagnosticCode,
     raise_if_browser_tab_crashed,
 )
+from .tracking_policy import TRANSFERRED, is_transferred
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +66,8 @@ class EditorialManagerTracker:
         current_lower = current.lower()
         disposition_lower = disposition.lower()
 
+        if is_transferred(current) or (not current and disposition_lower in {"transfer", "transferred"}):
+            return "Reject", TRANSFERRED
         if "accept" in disposition_lower or "completed - accept" in current_lower:
             return "Accept", current or "Completed - Accept"
         if "reject and resubmit" in disposition_lower or "reject and resubmit" in current_lower:

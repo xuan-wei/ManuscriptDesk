@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no">
+  <meta name="viewport" content="width=device-width,initial-scale=1.0">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="referrer" content="no-referrer">
@@ -15,7 +15,15 @@
     .c-t{background:{{ '#f7971e' if update_message else '#667eea' }}}.c-a{background:#34c759}.c-v{background:#ff9500}.c-r{background:#5ac8fa}.c-x{background:#ff3b30}.c-new{background:#ff3b30}
     .spacer{flex:1}.ts{font-size:.62em;color:#8e8e93;white-space:normal;text-align:right;line-height:1.3;max-width:210px}
     table{width:100%;max-width:100%;table-layout:fixed;border-collapse:collapse;background:#fff;font-size:.82em}
-    col.c-num{width:7%}col.c-journal{width:11%}col.c-title{width:27%}col.c-status{width:36%}col.c-updated{width:19%}
+    col.c-num{width:5%}col.c-journal{width:8%}col.c-title{width:24%}col.c-status{width:37%}col.c-updated,col.c-checked{width:13%}
+    @media(max-width:520px), (max-width:960px) and (pointer:coarse) and (orientation:landscape){
+      body{font-size:13px;-webkit-text-size-adjust:100%;text-size-adjust:100%}
+      table th,table td{padding-block:5px}
+    }
+    @media(max-width:520px){
+      col.c-journal{width:10%}col.c-title{width:22%}col.c-status{width:33%}col.c-updated,col.c-checked{width:15%}
+      table th,table td{padding-inline:2px}
+    }
     th{background:#f8f8f8;color:#8e8e93;font-weight:600;font-size:.7em;text-transform:uppercase;letter-spacing:.3px;padding:6px 5px;text-align:left;position:sticky;top:37px;z-index:5;white-space:normal;overflow-wrap:anywhere}
     td{padding:6px 5px;border-bottom:1px solid #f0f0f0;vertical-align:middle;white-space:normal;overflow-wrap:anywhere;word-break:break-word}tr:last-child td{border-bottom:none}tr.changed{background:#fffbe6}
     .n{color:#8e8e93;font-size:.8em;text-align:center}.j{font-weight:700;font-size:.78em;color:{{ '#f7971e' if update_message else '#667eea' }};white-space:normal}.tt{font-weight:500;white-space:normal;overflow-wrap:anywhere}
@@ -47,19 +55,17 @@
 <div class="waiting">更新仍在进行，请点击下方按钮继续等待。<br><a class="continue" href="{{ continuation_url }}">继续等待更新结果</a></div>
 {% elif manuscripts %}
 <table>
-  <colgroup><col class="c-num"><col class="c-journal"><col class="c-title"><col class="c-status"><col class="c-updated"></colgroup>
-  <thead><tr><th>#</th><th>J</th><th>Title</th><th>Status</th><th>Updated</th></tr></thead>
+  <colgroup><col class="c-num"><col class="c-journal"><col class="c-title"><col class="c-status"><col class="c-updated"><col class="c-checked"></colgroup>
+  <thead><tr><th>#</th><th>J</th><th>Title</th><th>Status</th><th title="当前状态开始时间">Updated</th><th title="上次成功查到这篇稿件的时间">Last Checked</th></tr></thead>
   <tbody>
   {% for m in manuscripts %}
-    {% set title_words = (m.title or m.manuscript_id).split()[:3] %}
-    {% set short_title = title_words | join(' ') %}
-    {% if (m.title or m.manuscript_id).split() | length > 3 %}{% set short_title = short_title + '...' %}{% endif %}
+    {% set title = (m.title or m.manuscript_id).split() | join(' ') %}
     {% set first_seen = m.status_pair_first_seen_at or '' %}
     {% set first_seen_ago = m.status_pair_first_seen_ago or '' %}
     <tr{% if m.status_changed %} class="changed"{% endif %}>
       <td class="n">{{ loop.index }}</td>
       <td class="j">{{ m.short_name or m.journal[:4] }}</td>
-      <td class="tt" title="{{ m.title or m.manuscript_id }}">{{ short_title }}</td>
+      <td class="tt" title="{{ title }}">{{ title[:20] }}{% if title|length > 20 %}…{% endif %}</td>
       <td>
         {% set ds = m.detailed_status or m.status %}
         {% set label = m.status if ds == m.status else m.status + ' (' + ds + ')' %}
@@ -71,7 +77,8 @@
         {% else %}<span class="st s-u" title="{{ label }}">{{ label }}</span>{% endif %}
         {% if m.status_changed %}<span class="change-badge">NEW</span>{% endif %}
       </td>
-      <td class="dt" title="{{ first_seen }}">{{ first_seen_ago }}</td>
+      <td class="dt" title="{{ first_seen }}">{{ first_seen_ago or '—' }}</td>
+      <td class="dt" title="{{ m.recorded_at or '' }}">{{ m.last_checked_ago or '—' }}</td>
     </tr>
   {% endfor %}
   </tbody>

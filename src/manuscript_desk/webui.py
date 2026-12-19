@@ -199,8 +199,8 @@ def _update_status_view(request_item: dict | None, last_db_update: str | None = 
     }
 
 
-def _time_ago(value: str | None) -> str:
-    """Format a stored manuscript date like the legacy mobile Shortcut view."""
+def _time_ago(value: str | None, *, subday: bool = False) -> str:
+    """Keep date-only status ages in days; show finer ages for successful checks."""
     if not value:
         return ""
     text = str(value).strip()
@@ -228,7 +228,13 @@ def _time_ago(value: str | None) -> str:
         return ""
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
-    days = max(0, int((datetime.now(timezone.utc) - parsed.astimezone(timezone.utc)).total_seconds()) // 86400)
+    seconds = max(0, int((datetime.now(timezone.utc) - parsed.astimezone(timezone.utc)).total_seconds()))
+    if subday and seconds < 86400:
+        if seconds < 60:
+            return "just now"
+        count, unit = (seconds // 60, "minute") if seconds < 3600 else (seconds // 3600, "hour")
+        return f"{count} {unit}{'s' if count != 1 else ''} ago"
+    days = seconds // 86400
     if days == 0:
         return "today"
     if days == 1:
@@ -305,12 +311,10 @@ def _is_nav_active(request: Request, target: str) -> bool:
     view = request.query_params.get("view", "")
     if target == "manuscripts":
         return path == "/" and view == "all"
-    if target == "starred":
-        return path == "/" and view == "starred"
+    if target in {"starred", "changed", "hidden"}:
+        return path == "/" and view == target
     if target == "ongoing":
         return path == "/" and view in {"", "ongoing"}
-    if target == "hidden":
-        return path == "/" and view == "hidden"
     return path == target
 
 
@@ -1497,47 +1501,43 @@ def install_ui(
             return redirect("/login")
         if session["is_admin"]:
             return redirect("/admin/users")
+        return workspace(request, session, request.query_params.get("view", "ongoing"))
+
+    def workspace(request: Request, session: dict, view: str):
         owner = session["user_id"]
-        view = request.query_params.get("view", "ongoing")
-        projection_view = "hidden" if view == "hidden" else "visible"
-        cards = repository.manuscript_cards(owner, view=projection_view)
+        managing = request.url.path == "/journeys"
+        if not managing and view not in {"all", "ongoing", "changed", "hidden", "starred"}:
+            view = "ongoing"
+        if managing and view not in {"groups", "singles", "all"}:
+            view = "groups"
+        cards = repository.manuscript_cards(
+            owner, view="all" if managing else "hidden" if view == "hidden" else "visible"
+        )
+        counts = {
+            "all": len(cards),
+            "groups": sum(c["kind"] == "journey" for c in cards),
+            "singles": sum(c["kind"] == "manuscript" for c in cards),
+            "ongoing": sum(repository.is_ongoing_card(c) for c in cards),
+            "starred": sum(bool(c["starred_count"]) for c in cards),
+            "changed": sum(bool(c["unread_count"]) for c in cards),
+        }
         if view == "starred":
-            cards = [card for card in cards if card["starred_count"]]
+            cards = [c for c in cards if c["starred_count"]]
         elif view == "ongoing":
-            cards = [card for card in cards if repository.is_ongoing_card(card)]
-        manuscripts = []
-        for card in cards:
-            item = dict(card["representative"])
-            item.setdefault("SE_or_DE", item.get("editor", ""))
-            item.update(
-                card_key=card["card_key"],
-                card_kind=card["kind"],
-                journey_id=card["journey_id"],
-                journey_revision=card["revision"],
-                member_count=card["member_count"],
-                journey_members=card["members"],
-                starred_count=card["starred_count"],
-                unread_count=card["unread_count"],
-                is_hidden=card["hidden"],
-                search_text=card["search_text"],
-            )
-            manuscripts.append(item)
-        starred = repository.starred_ids(owner)
-        changed = repository.changed_status_ids(owner, repository._latest_submission_rows(owner))
-        journal_configs = repository.list_journal_configs_for_browser(owner, enabled_only=True)
-        scheduler_status = {"is_running": False, "next_run_time": "由独立调度器管理"}
+            cards = [c for c in cards if repository.is_ongoing_card(c)]
+        elif view == "changed":
+            cards = [c for c in cards if c["unread_count"]]
+        elif view in {"groups", "singles"}:
+            cards = [c for c in cards if (c["kind"] == "journey") == (view == "groups")]
         return render(
             "index.html",
             request,
             session,
-            manuscripts=manuscripts,
-            starred_ids=starred,
-            changed_ids=changed,
-            all_change_count=len(changed),
-            journal_configs=journal_configs,
-            scheduler_status=scheduler_status,
+            cards=cards,
+            counts=counts,
+            managing=managing,
+            journal_configs=repository.list_journal_configs_for_browser(owner),
             workspace_view=view,
-            current_time=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
         )
 
     @app.get("/journeys", response_class=HTMLResponse)
@@ -1548,14 +1548,14 @@ def install_ui(
         if session["is_admin"]:
             return redirect("/admin/users")
         edit = request.query_params.get("edit")
-        selected_id = None
-        if edit is not None:
-            try:
-                selected_id = int(edit)
-            except ValueError:
-                return HTMLResponse("submission journey not found", status_code=404)
-            if selected_id <= 0 or not repository.submission_journey(session["user_id"], selected_id):
-                return HTMLResponse("submission journey not found", status_code=404)
+        if edit is None:
+            return workspace(request, session, request.query_params.get("view", "groups"))
+        try:
+            selected_id = int(edit)
+        except ValueError:
+            return HTMLResponse("submission journey not found", status_code=404)
+        if selected_id <= 0 or not repository.submission_journey(session["user_id"], selected_id):
+            return HTMLResponse("submission journey not found", status_code=404)
         return render(
             "journeys.html",
             request,
@@ -1574,6 +1574,28 @@ def install_ui(
             return redirect("/admin/users")
         configs = repository.list_journal_configs_for_browser(session["user_id"])
         return render("config.html", request, session, journal_configs=configs)
+
+    @app.get("/updates", response_class=HTMLResponse)
+    async def updates_page(request: Request):
+        session = get_session(request)
+        if not session:
+            return redirect("/login")
+        if session["is_admin"]:
+            return redirect("/admin/users")
+        owner = session["user_id"]
+        journals = repository.journal_update_rows(owner)
+        working = repository.working_update_target(owner)["enabled_journal_config_ids"]
+        starred = repository.starred_update_target(owner)["enabled_journal_config_ids"]
+        return render(
+            "updates.html",
+            request,
+            session,
+            journals=journals,
+            working=working,
+            starred=starred,
+            enabled_count=sum(j["enabled"] for j in journals),
+            update=current_update_status(owner),
+        )
 
     @app.get("/automation", response_class=HTMLResponse)
     async def automation_page(request: Request):
@@ -1662,6 +1684,30 @@ def install_ui(
             metadata={"original_id": original_id},
         )
         return {"success": True, "hidden": False}
+
+    @app.post("/api/journey-regroup")
+    @app.post("/api/manuscript-batch")
+    async def workspace_change(request: Request):
+        session, error = api_guard(request, write=True)
+        if error:
+            return error
+        if session["is_admin"]:
+            return JSONResponse({"detail": "请使用普通用户账号。"}, status_code=403)
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError("invalid request")
+            if request.url.path.endswith("/journey-regroup"):
+                inverse = repository.regroup_submissions(session["user_id"], body.get("before"), body.get("after"))
+                return {"success": True, "undo": inverse}
+            repository.batch_mark(session["user_id"], body.get("ids"), body.get("action"), body.get("groups"))
+            return {"success": True}
+        except ValueError:
+            return JSONResponse({"detail": "请选择有效的投稿，单次最多 500 条。"}, status_code=400)
+        except LookupError:
+            return JSONResponse({"detail": "稿件或历程不存在，请刷新后重试。"}, status_code=404)
+        except (RuntimeError, sqlite3.IntegrityError):
+            return JSONResponse({"detail": "历程已变化或已隐藏，请刷新后重试。"}, status_code=409)
 
     @app.post("/api/journeys")
     async def api_create_journey(request: Request):
@@ -1954,7 +2000,7 @@ def install_ui(
                 return JSONResponse({"detail": "更新请求格式无效"}, status_code=400)
             if not isinstance(payload, dict):
                 return JSONResponse({"detail": "更新请求格式无效"}, status_code=400)
-        if payload is None:
+        if payload is None or payload == {"update_scope": "all"}:
             if not repository.list_journal_configs(owner, enabled_only=True):
                 return JSONResponse(
                     {
@@ -1966,14 +2012,28 @@ def install_ui(
                     },
                     status_code=409,
                 )
+        elif payload.get("update_scope") in ("working", "starred"):
+            if set(payload) != {"update_scope"}:
+                return JSONResponse({"detail": "更新范围由系统按稿件确定，不能指定期刊。"}, status_code=400)
+            scope = payload["update_scope"]
+            target = (
+                repository.working_update_target(owner)
+                if scope == "working"
+                else repository.starred_update_target(owner)
+            )
+            ids = target["enabled_journal_config_ids"]
+            if not ids:
+                label = "进行中" if scope == "working" else "标星"
+                return JSONResponse({"detail": f"没有包含{label}稿件的已启用期刊。"}, status_code=409)
+            payload = {"update_scope": scope, "journal_config_ids": ids}
         else:
+            if payload.get("update_scope") != "journal":
+                return JSONResponse({"detail": "更新请求格式无效"}, status_code=400)
             try:
                 normalized = repository._normalize_run_payload(owner, "update", payload)
             except PermissionError:
                 return JSONResponse({"detail": "期刊配置不存在"}, status_code=404)
             except ValueError:
-                return JSONResponse({"detail": "更新请求格式无效"}, status_code=400)
-            if normalized.get("update_scope") != "journal":
                 return JSONResponse({"detail": "更新请求格式无效"}, status_code=400)
             enabled = repository.journal_configs_by_ids(owner, normalized["journal_config_ids"], enabled_only=True)
             if not enabled:
@@ -2006,7 +2066,7 @@ def install_ui(
                     "outcome": None,
                     "request_id": active_id,
                     "error_code": "update_conflict",
-                    "message": "另一个不包含该期刊的更新正在进行，请等待完成后重试。",
+                    "message": "另一项不同范围的更新正在进行，请等待完成后重试。",
                     "created": False,
                 },
                 status_code=409,
@@ -2021,7 +2081,9 @@ def install_ui(
         session, error = api_guard(request)
         if error:
             return error
-        owner = session["user_id"]
+        return current_update_status(session["user_id"])
+
+    def current_update_status(owner: int) -> dict:
         active = repository.active_update_request(owner)
         with repository.connection() as conn:
             row = conn.execute(
@@ -2436,6 +2498,7 @@ def install_ui(
             item["status_changed"] = item["original_id"] in unread_ids
             first_seen = item.get("status_pair_first_seen_at") or ""
             item["status_pair_first_seen_ago"] = _time_ago(first_seen)
+            item["last_checked_ago"] = _time_ago(item.get("recorded_at"), subday=True)
         label = "标星稿件" if manuscript_scope == "starred" else "进行中稿件"
         response = templates.TemplateResponse(
             "shortcut_starred.html",

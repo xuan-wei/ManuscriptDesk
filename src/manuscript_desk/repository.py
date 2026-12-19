@@ -9,9 +9,10 @@ from typing import Any
 from .automation_summaries import project_automation_summary
 from .schema import assert_schema, connect
 from .security import normalize_email, normalize_username, token_hash
-from .submission_dates import annotate_submission_date, submission_order_key
+from .submission_dates import annotate_submission_date, parse_submission_date, submission_order_key
 from .timezones import DEFAULT_TIMEZONE, validate_timezone
 from .tracking_models import unique_manuscript_snapshots
+from .tracking_policy import is_transferred, status_pair
 
 
 def require_owner(owner_user_id: int) -> int:
@@ -304,6 +305,25 @@ class Repository:
         with self.connection() as conn:
             return [dict(row) for row in conn.execute(sql, (owner_user_id,))]
 
+    def journal_update_rows(self, owner_user_id: int) -> list[dict]:
+        """Latest attempt per configuration, including disabled and never queried journals."""
+        require_owner(owner_user_id)
+        with self.connection() as conn:
+            rows = conn.execute(
+                """WITH latest AS (
+                       SELECT journal_config_id, MAX(id) AS log_id FROM query_logs
+                       WHERE owner_user_id=? GROUP BY journal_config_id
+                   )
+                   SELECT j.id,j.journal_name,j.short_name,j.provider,j.enabled,
+                          q.query_time,q.success,q.manuscripts_found
+                   FROM journal_configs j
+                   LEFT JOIN latest ON latest.journal_config_id=j.id
+                   LEFT JOIN query_logs q ON q.id=latest.log_id AND q.owner_user_id=j.owner_user_id
+                   WHERE j.owner_user_id=? ORDER BY j.enabled DESC,j.journal_name,j.id""",
+                (owner_user_id, owner_user_id),
+            )
+            return [dict(row) for row in rows]
+
     def list_journal_configs_for_browser(self, owner_user_id: int, enabled_only: bool = False) -> list[dict]:
         """Return only fields safe and useful in tenant browser responses."""
         require_owner(owner_user_id)
@@ -478,34 +498,31 @@ class Repository:
                             NULLIF(r.submitted_date,''),
                             ''
                           ) AS first_submitted_date,
-                          (
-                            SELECT COALESCE(
-                                     NULLIF(h.decision_date,''),
-                                     NULLIF(h.status_date,''),
-                                     h.recorded_at
-                                   )
-                            FROM manuscript_records h
-                            WHERE h.owner_user_id=r.owner_user_id
-                              AND h.original_id=r.original_id
-                              AND h.version_number=r.version_number
-                              AND h.status=r.status
-                              AND h.detailed_status=r.detailed_status
-                              AND h.id>(
-                                SELECT COALESCE(MAX(previous.id),0)
-                                FROM manuscript_records previous
-                                WHERE previous.owner_user_id=r.owner_user_id
-                                  AND previous.original_id=r.original_id
-                                  AND previous.version_number=r.version_number
-                                  AND previous.id<r.id
-                                  AND (
-                                    previous.status<>r.status
-                                    OR previous.detailed_status<>r.detailed_status
-                                  )
-                              )
-                            ORDER BY datetime(h.recorded_at) ASC,h.id ASC
-                            LIMIT 1
-                          ) AS status_pair_first_seen_at
+                          (SELECT m.submitted_date FROM manuscript_records m
+                           WHERE m.owner_user_id=r.owner_user_id AND m.original_id=r.original_id
+                             AND m.version_number=r.version_number AND TRIM(m.submitted_date)<>''
+                           ORDER BY m.id DESC LIMIT 1) AS latest_submitted_date,
+                          first_state.decision_date AS first_decision,
+                          first_state.status_date AS first_status_date,
+                          first_state.recorded_at AS first_observed,
+                          NOT EXISTS (SELECT 1 FROM manuscript_records earlier
+                              WHERE earlier.owner_user_id=r.owner_user_id AND earlier.original_id=r.original_id
+                              AND earlier.version_number=r.version_number AND earlier.id<first_state.id
+                          ) AS initial_state
                    FROM manuscript_records r
+                   JOIN manuscript_records first_state ON first_state.id=(
+                       SELECT h.id FROM manuscript_records h
+                       WHERE h.owner_user_id=r.owner_user_id AND h.original_id=r.original_id
+                         AND h.version_number=r.version_number AND h.id<=r.id
+                         AND h.id>(
+                             SELECT COALESCE(MAX(previous.id),0) FROM manuscript_records previous
+                             WHERE previous.owner_user_id=r.owner_user_id AND previous.original_id=r.original_id
+                               AND previous.version_number=r.version_number AND previous.id<r.id
+                               AND (previous.detailed_status<>r.detailed_status OR
+                                    (previous.status<>r.status AND lower(trim(r.detailed_status))<>'submission transferred'))
+                         )
+                       ORDER BY h.id LIMIT 1
+                   )
                    LEFT JOIN journal_configs j
                      ON j.id=r.journal_config_id
                     AND j.owner_user_id=r.owner_user_id
@@ -528,6 +545,26 @@ class Repository:
             )
             items = [dict(row) for row in rows]
             for item in items:
+                item["status"], item["detailed_status"] = status_pair(item["status"], item["detailed_status"])
+                initial = item.pop("initial_state")
+                # Only the first observed review state of this version can use its
+                # submission as a baseline. Never backdate a later transition.
+                sources = [
+                    ("decision", item.pop("first_decision")),
+                    ("status", item.pop("first_status_date")),
+                    (
+                        "submission",
+                        item["latest_submitted_date"] if initial and item["status"] == "Under Review" else None,
+                    ),
+                    ("observed", item.pop("first_observed")),
+                ]
+                source, when = next(
+                    ((source, value) for source, value in sources if parse_submission_date(value)), ("", "")
+                )
+                item["status_pair_first_seen_at"] = when
+                item["status_date_source"] = source
+                if not parse_submission_date(item["decision_date"]):
+                    item["decision_date"] = ""
                 item["submitted_date"] = item.pop("first_submitted_date", "")
                 annotate_submission_date(item)
             return items
@@ -558,6 +595,9 @@ class Repository:
             previous_state: tuple[Any, ...] | None = None
             for row in rows:
                 record = dict(row)
+                record["status"], record["detailed_status"] = status_pair(record["status"], record["detailed_status"])
+                if not parse_submission_date(record["decision_date"]):
+                    record["decision_date"] = ""
                 state = (
                     record["manuscript_id"],
                     record["version_number"],
@@ -715,6 +755,10 @@ class Repository:
                    WHERE journey_id=? AND owner_user_id=? ORDER BY position""",
                 (journey_id, owner_user_id),
             ).fetchall()
+        return self._project_journey(journey, memberships, rows_by_id, stars, hidden, changed)
+
+    @staticmethod
+    def _project_journey(journey, memberships, rows_by_id, stars, hidden, changed):
         members = []
         for membership in memberships:
             record = rows_by_id.get(membership["original_id"])
@@ -756,6 +800,132 @@ class Repository:
                 )
             ]
         return [journey for journey_id in ids if (journey := self.submission_journey(owner_user_id, journey_id))]
+
+    def regroup_submissions(self, owner: int, before: list, after: list) -> dict:
+        """Replace a complete partition atomically. The inverse uses the same revision checks."""
+        require_owner(owner)
+        if not isinstance(before, list) or not isinstance(after, list) or not before or not after:
+            raise ValueError("invalid plan")
+        if not all(isinstance(item, dict) for item in before):
+            raise ValueError("invalid snapshot")
+        prior = [item.get("ids") for item in before]
+        for partition in (prior, after):
+            if any(not isinstance(group, list) or not group for group in partition):
+                raise ValueError("empty group")
+            flat = [mid for group in partition for mid in group]
+            if len(flat) > 500 or any(not isinstance(mid, str) or not mid or mid.strip() != mid for mid in flat):
+                raise ValueError("invalid submission")
+            if len(set(flat)) != len(flat):
+                raise ValueError("duplicate submission")
+        ids = [mid for group in prior for mid in group]
+        if set(ids) != set(flat) or len(ids) < 2:
+            raise ValueError("partition mismatch")
+        with self.connection(immediate=True) as conn:
+            self._validate_owned_submissions(conn, owner, ids)
+            rows = {item["original_id"]: item for item in self._latest_submission_rows(owner, connection=conn)}
+            memberships = {
+                row["original_id"]: row["journey_id"]
+                for row in conn.execute(
+                    "SELECT original_id,journey_id FROM submission_journey_members WHERE owner_user_id=?", (owner,)
+                )
+            }
+            existing = {}
+            for item in before:
+                jid, rev = item.get("id"), item.get("revision")
+                if jid is None:
+                    if len(item["ids"]) != 1 or rev is not None:
+                        raise ValueError("invalid standalone")
+                    if item["ids"][0] in memberships:
+                        raise RuntimeError("already grouped")
+                    continue
+                if type(jid) is not int or type(rev) is not int or not 0 < jid < 2**63 or jid in existing:
+                    raise ValueError("invalid journey")
+                current = self._require_journey(conn, owner, jid)
+                actual = {mid for mid, parent in memberships.items() if parent == jid}
+                if current["revision"] != rev or actual != set(item["ids"]) or current["hidden_at"]:
+                    raise RuntimeError("stale or hidden journey")
+                existing[jid] = rev
+            # Keep a destination's identity when including its members; never re-use a removed ID.
+            conn.executemany(
+                "DELETE FROM submission_journey_members WHERE owner_user_id=? AND journey_id=?",
+                [(owner, jid) for jid in existing],
+            )
+            result = []
+            for group in after:
+                ordered = sorted(group, key=lambda mid: submission_order_key(rows[mid]))
+                if len(group) == 1:
+                    result.append({"ids": ordered})
+                    continue
+                jid = next((memberships.get(mid) for mid in group if memberships.get(mid) in existing), None)
+                if jid is not None:
+                    revision = existing.pop(jid) + 1
+                    conn.execute(
+                        "UPDATE submission_journeys SET revision=?,updated_at=CURRENT_TIMESTAMP WHERE owner_user_id=? AND id=?",
+                        (revision, owner, jid),
+                    )
+                else:
+                    jid = conn.execute("INSERT INTO submission_journeys(owner_user_id) VALUES(?)", (owner,)).lastrowid
+                    revision = 1
+                conn.executemany(
+                    "INSERT INTO submission_journey_members(owner_user_id,journey_id,original_id,position) VALUES(?,?,?,?)",
+                    [(owner, jid, mid, n) for n, mid in enumerate(ordered)],
+                )
+                result.append({"id": jid, "revision": revision, "ids": ordered})
+            conn.executemany(
+                "DELETE FROM submission_journeys WHERE owner_user_id=? AND id=?", [(owner, jid) for jid in existing]
+            )
+            self._audit_in_connection(
+                conn, owner, "journey_regroup", {"submissions": len(ids), "before": len(before), "after": len(after)}
+            )
+        return {"before": result, "after": prior}
+
+    def batch_mark(self, owner: int, ids: list, action: str, groups: list | None = None) -> None:
+        require_owner(owner)
+        if not isinstance(ids, list) or not 0 < len(ids) <= 500 or not all(isinstance(mid, str) for mid in ids):
+            raise ValueError("invalid list")
+        ids = self._validate_original_ids(ids)
+        count = len(ids)
+        statements = {
+            "star": "INSERT OR IGNORE INTO manuscript_stars(owner_user_id,original_id) VALUES(?,?)",
+            "unstar": "DELETE FROM manuscript_stars WHERE owner_user_id=? AND original_id=?",
+            "hide": "INSERT OR IGNORE INTO manuscript_hides(owner_user_id,original_id) VALUES(?,?)",
+        }
+        if not isinstance(action, str) or action not in statements:
+            raise ValueError("invalid action")
+        with self.connection(immediate=True) as conn:
+            self._validate_owned_submissions(conn, owner, ids)
+            if action == "hide":
+                if groups is not None and not isinstance(groups, list):
+                    raise ValueError("invalid group")
+                grouped = {
+                    row["original_id"]: row["journey_id"]
+                    for row in conn.execute(
+                        "SELECT original_id,journey_id FROM submission_journey_members WHERE owner_user_id=?", (owner,)
+                    )
+                }
+                remaining = set(ids)
+                for snapshot in groups or []:
+                    if (
+                        not isinstance(snapshot, dict)
+                        or type(snapshot.get("id")) is not int
+                        or not 0 < snapshot["id"] < 2**63
+                    ):
+                        raise ValueError("invalid group")
+                    jid = snapshot["id"]
+                    current = self._require_journey(conn, owner, jid)
+                    members = {mid for mid, parent in grouped.items() if parent == jid}
+                    if current["revision"] != snapshot.get("revision") or not members.issubset(remaining):
+                        raise RuntimeError("stale selection")
+                    conn.execute(
+                        "UPDATE submission_journeys SET hidden_at=CURRENT_TIMESTAMP,revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE owner_user_id=? AND id=?",
+                        (owner, jid),
+                    )
+                    remaining -= members
+                if any(mid in grouped for mid in remaining):
+                    raise RuntimeError("changed membership")
+                ids = sorted(remaining)
+            conn.executemany(statements[action], [(owner, mid) for mid in ids])
+            self._audit_in_connection(conn, owner, "manuscript_batch_" + action, {"count": count})
 
     def replace_submission_journey_members(
         self, owner_user_id: int, journey_id: int, original_ids: list[str], expected_revision: int
@@ -902,7 +1072,7 @@ class Repository:
         current_items = items if items is not None else self._latest_submission_rows(owner_user_id)
         with self.connection() as conn:
             acknowledgements = {
-                row["original_id"]: (row["ack_status"], row["ack_detailed_status"])
+                row["original_id"]: status_pair(row["ack_status"], row["ack_detailed_status"])
                 for row in conn.execute(
                     "SELECT original_id,ack_status,ack_detailed_status FROM manuscript_acks WHERE owner_user_id=?",
                     (owner_user_id,),
@@ -931,12 +1101,45 @@ class Repository:
         require_owner(owner_user_id)
         if view not in {"visible", "hidden", "all"}:
             raise ValueError("invalid manuscript card view")
-        rows = self._latest_submission_rows(owner_user_id)
+        with self.connection() as conn:
+            conn.execute("BEGIN")
+            rows = self._latest_submission_rows(owner_user_id, connection=conn)
+            last_success = {
+                row[0]: row[1]
+                for row in conn.execute(
+                    """SELECT journal_config_id,MAX(query_time) FROM query_logs
+                   WHERE owner_user_id=? AND success=1 GROUP BY journal_config_id""",
+                    (owner_user_id,),
+                )
+            }
+        for row in rows:
+            last = last_success.get(row["journal_config_id"])
+            row["last_journal_success"] = last
+            checked = parse_submission_date(row["recorded_at"])
+            queried = parse_submission_date(last)
+            # Query logs are written after all snapshots. Allow a second for the
+            # same transaction to cross a wall-clock boundary.
+            row["missing_in_latest_query"] = bool(checked and queried and queried - checked > timedelta(seconds=1))
         by_id = {row["original_id"]: row for row in rows}
         stars = self.starred_ids(owner_user_id)
         hidden = self.hidden_ids(owner_user_id)
         changed = self.changed_status_ids(owner_user_id, rows)
-        journeys = self.list_submission_journeys(owner_user_id)
+        with self.connection() as conn:
+            rows_for_journeys = conn.execute(
+                """SELECT j.id, j.revision, j.hidden_at, m.original_id, m.position
+                   FROM submission_journeys j JOIN submission_journey_members m
+                     ON j.id=m.journey_id AND j.owner_user_id=m.owner_user_id
+                   WHERE j.owner_user_id=? ORDER BY j.id,m.position""",
+                (owner_user_id,),
+            ).fetchall()
+        grouped: dict[int, list] = {}
+        for member in rows_for_journeys:
+            grouped.setdefault(member["id"], []).append(member)
+        journeys = []
+        for members in grouped.values():
+            projected = self._project_journey(members[0], members, by_id, stars, hidden, changed)
+            if projected:
+                journeys.append(projected)
         grouped_ids = {member["original_id"] for journey in journeys for member in journey["members"]}
         cards: list[dict[str, Any]] = []
         for row in rows:
@@ -947,7 +1150,7 @@ class Repository:
             if view == "visible" and is_hidden or view == "hidden" and not is_hidden:
                 continue
             representative = dict(row)
-            representative["is_hidden"] = is_hidden
+            representative.update(is_hidden=is_hidden, starred=original_id in stars, unread=original_id in changed)
             cards.append(
                 {
                     "card_key": f"manuscript:{original_id}",
@@ -996,7 +1199,10 @@ class Repository:
 
     @staticmethod
     def is_ongoing_card(card: dict[str, Any]) -> bool:
-        return card["representative"].get("status") in {"Under Review", "Revision"} or card["unread_count"] > 0
+        current = card["representative"]
+        if is_transferred(current.get("detailed_status", "")):
+            return False
+        return current.get("status") in {"Under Review", "Revision"} or card["unread_count"] > 0
 
     def manuscript_card_statistics(self, owner_user_id: int, *, view: str = "visible") -> dict[str, int]:
         cards = self.manuscript_cards(owner_user_id, view=view)
@@ -1946,7 +2152,7 @@ class Repository:
         current_items = items if items is not None else self.latest_manuscripts(owner_user_id)
         with self.connection() as conn:
             acknowledgements = {
-                row["original_id"]: (row["ack_status"], row["ack_detailed_status"])
+                row["original_id"]: status_pair(row["ack_status"], row["ack_detailed_status"])
                 for row in conn.execute(
                     "SELECT original_id,ack_status,ack_detailed_status FROM manuscript_acks WHERE owner_user_id=?",
                     (owner_user_id,),
@@ -2074,4 +2280,7 @@ def manuscript_fingerprint(record: dict[str, Any]) -> str:
         "detailed_status",
     )
     payload = {field: str(record.get(field) or "").strip() for field in fields}
+    if is_transferred(payload["detailed_status"]):
+        # Keep the pre-reclassification fingerprint for existing digests and ack links.
+        payload["status"] = "Under Review"
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()

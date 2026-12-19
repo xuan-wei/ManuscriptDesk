@@ -40,11 +40,13 @@
         {{ nav_link(request, 'manuscripts', '/?view=all', '全部稿件', 'papers') }}
         {{ nav_link(request, 'ongoing', '/?view=ongoing', '进行中', 'clock') }}
         {{ nav_link(request, 'starred', '/?view=starred', '标星稿件', 'star') }}
+        {{ nav_link(request, 'changed', '/?view=changed', '有新状态', 'activity') }}
         {{ nav_link(request, 'hidden', '/?view=hidden', '隐藏稿件', 'archive') }}
         {{ nav_link(request, '/journeys', '/journeys', '投稿历程管理', 'link') }}
       </section>
       <section class="app-nav-group" aria-labelledby="nav-workflow">
         <h2 id="nav-workflow">工作流</h2>
+        {{ nav_link(request, '/updates', '/updates', '期刊更新', 'refresh') }}
         {{ nav_link(request, '/automation', '/automation', '自动化', 'clock') }}
         {{ nav_link(request, '/shortcuts', '/shortcuts', '快捷指令', 'link') }}
         {{ nav_link(request, '/config', '/config', '期刊配置', 'settings') }}

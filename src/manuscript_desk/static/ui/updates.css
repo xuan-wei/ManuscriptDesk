@@ -1,0 +1,25 @@
+.updates {padding:clamp(16px, 2.5vw, 30px)}
+.update-tools {display:flex; flex-wrap:wrap; gap:12px}
+.update-tools span {font-weight:500; padding-left:6px; border-left:1px solid currentColor}
+.updates button:disabled {opacity:.56; cursor:not-allowed}
+.updates[data-active=true] button:not([data-unavailable]) {cursor:progress}
+#update-feedback {margin:18px 0 6px; padding:10px 14px; border-radius:8px; background:var(--app-primary-soft); color:#35468c; font-size:14px}
+#update-feedback.problem {background:#fff0e4}
+.updates .problem, #update-feedback.problem {color:#933b18}
+.journal-list {list-style:none; padding:0; margin:0}
+.journal-list li {display:grid; grid-template-columns:minmax(0,1fr) minmax(210px,30%) auto; align-items:center; gap:20px; padding:18px 0; border-bottom:1px solid var(--app-border-soft)}
+.journal-name {overflow-wrap:anywhere}
+.journal-name span {color:var(--app-primary); margin-right:6px}
+.journal-list small {display:block; color:var(--app-muted); font-size:13px}
+.journal-name small {margin-top:4px}
+.journal-result {font-size:14px; font-variant-numeric:tabular-nums}
+.journal-list button {min-width:84px; color:var(--app-primary)!important}
+.updates footer {display:flex; flex-wrap:wrap; justify-content:space-between; gap:8px; font-size:13px; color:var(--app-muted); padding-top:18px}
+.updates footer a {color:var(--app-primary)}
+@media(max-width:720px){
+  .update-tools {display:grid; gap:8px}
+  .update-tools span {margin-left:auto; padding-left:12px}
+  .journal-list li {grid-template-columns:minmax(0,1fr) auto; gap:6px 10px}
+  .journal-list button {grid-area:1/2/3/3; min-width:64px}
+  .journal-result {grid-column:1}
+}

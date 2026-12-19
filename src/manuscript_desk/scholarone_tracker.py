@@ -16,7 +16,9 @@ from .provider_origins import (
     UnsafeNavigationError,
     canonicalize_legacy_scholarone_url,
 )
+from .submission_dates import parse_submission_date
 from .tracking_models import (
+    BrowserTimeoutError,
     ProviderLoginError,
     ProviderUnavailableError,
     raise_if_browser_tab_crashed,
@@ -530,12 +532,13 @@ class ScholarOneTracker:
                         else:
                             data["status"] = status_text
 
-                        status_with_decision_data = data["status"]
-                        if "(" in status_with_decision_data:
-                            data["status"] = status_with_decision_data.split("(")[0].strip()
-                            data["decision_date"] = status_with_decision_data.split("(")[1].split(")")[0].strip()
-                        else:
-                            data["decision_date"] = ""
+                        # Score(s) and similar parentheticals are not decision dates.
+                        raw = data["status"]
+                        prefix, _, suffix = raw.rpartition("(")
+                        candidate = suffix.partition(")")[0].strip()
+                        if prefix and ")" in suffix and parse_submission_date(candidate):
+                            data["status"] = prefix.strip()
+                            data["decision_date"] = candidate
                     except Exception as ex:
                         data["status"] = status_text
                         data["decision_date"] = ""
@@ -544,7 +547,7 @@ class ScholarOneTracker:
                 elif label == "submitted":
                     data["submitted_date"] = cell.text.strip()
 
-                elif label == "decisioned":
+                elif label == "decisioned" and parse_submission_date(cell.text):
                     data["decision_date"] = cell.text.strip()
 
             # 检查是否有必需的数据
@@ -577,61 +580,44 @@ class ScholarOneTracker:
             return None
 
     def get_manuscripts_submitted_by_me(self) -> list[ManuscriptStatus]:
-        """获取我提交的论文列表"""
-        manuscripts = []
+        """Read both primary queues. A Decisions menu link is not a page heading."""
+        navigation = SafeProviderNavigation(self.driver, "scholarone")
+        navigation.validate()
+        tables = self.driver.find_elements(By.ID, "authorDashboardQueue")
+        manuscripts = self._parse_manuscripts_table(submitted_by_me=True) if tables else []
+        # When an active submission exists the landing queue can switch from
+        # Decisions to Submitted. Preserve that queue before changing pages.
+        labels = ("Submitted Manuscripts", "Manuscripts with Decisions")
+        headings = self.driver.find_elements(By.CSS_SELECTOR, "h1, h2, h3") if tables else []
+        landing = next((h.text for h in headings if h.is_displayed() and any(label in h.text for label in labels)), "")
+        for label in labels:
+            if label in landing:
+                continue
+            links = self.driver.find_elements(By.XPATH, f"//a[contains(normalize-space(.), '{label}')]")
+            link = next((item for item in links if item.is_displayed()), None)
+            if link is None or link.get_attribute("aria-current") in {"page", "true"}:
+                continue
+            tables = self.driver.find_elements(By.ID, "authorDashboardQueue")
+            previous = tables[0] if tables else None
+            previous_text = previous.text if previous is not None else None
+            self.driver.execute_script("arguments[0].click();", link)
+            navigation.validate()
 
-        try:
-            logger.info("🔍 开始查找论文信息...")
+            def queue_loaded(driver):
+                navigation.validate()
+                current = driver.find_elements(By.ID, "authorDashboardQueue")
+                return bool(current) and (current[0] != previous or current[0].text != previous_text)
 
-            # 首先检查数据是否已经在页面上显示
-            page_source = self.driver.page_source
-            if "authorDashboardQueue" in page_source and "Manuscripts with Decisions" in page_source:
-                logger.info("✅ 检测到论文数据已经在页面上，直接解析表格")
-                return self._parse_manuscripts_table(submitted_by_me=True)
-
-            # 如果数据没有直接显示，尝试点击链接
-            logger.info("📌 数据未直接显示，尝试查找并点击决策链接...")
-
-            # 查找"Manuscripts with Decisions"链接
-            decision_link_xpaths = [
-                "//a[contains(text(), 'Manuscripts with Decisions')]",
-                "//a[contains(text(), 'Decisions')]",
-                "//li[contains(@class, 'nav-submenu')]//a[contains(text(), 'Manuscripts with Decisions')]",
-            ]
-
-            decisions_link = None
-            for xpath in decision_link_xpaths:
-                try:
-                    links = self.driver.find_elements(By.XPATH, xpath)
-                    if links:
-                        logger.info(f"找到决策链接: {xpath}")
-                        decisions_link = links[0]
-                        break
-                except Exception as exc:
-                    raise_if_browser_tab_crashed(exc)
-                    logger.warning("查找决策链接失败: type=%s", type(exc).__name__)
+            try:
+                WebDriverWait(self.driver, 8).until(queue_loaded)
+            except TimeoutException as exc:
+                navigation.validate()
+                # Some themes keep the current queue clickable as a no-op.
+                if previous is not None and self.driver.find_elements(By.ID, "authorDashboardQueue") == [previous]:
                     continue
-
-            if decisions_link:
-                # 点击找到的链接
-                logger.info(f"📌 点击决策链接: {decisions_link.text}")
-                self.driver.execute_script("arguments[0].click();", decisions_link)
-                SafeProviderNavigation(self.driver, "scholarone").validate()
-
-                # 解析表格
-                manuscripts = self._parse_manuscripts_table(submitted_by_me=True)
-            else:
-                logger.info("❌ 未找到有决策论文链接，可能没有相关数据")
-
-            logger.info(f"🎉 成功获取 {len(manuscripts)} 篇有决策的论文")
-            return manuscripts
-
-        except UnsafeNavigationError:
-            raise
-        except Exception as exc:
-            raise_if_browser_tab_crashed(exc)
-            logger.error("获取论文状态失败: type=%s", type(exc).__name__)
-            return []
+                raise BrowserTimeoutError() from exc
+            manuscripts.extend(self._parse_manuscripts_table(submitted_by_me=True))
+        return manuscripts
 
     def get_manuscripts_submitted_by_coauthors(self) -> list[ManuscriptStatus]:
         """获取我作为合作者的论文列表（非主要作者）"""

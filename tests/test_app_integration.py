@@ -10,9 +10,11 @@ import json
 import re
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
+from bs4 import BeautifulSoup
 from fastapi.testclient import TestClient
 
 from manuscript_desk.repository import Repository
@@ -499,6 +501,7 @@ def test_status_filter_has_native_hierarchy_without_changing_values(tmp_path):
         "reject",
         "reject-only",
         "desk",
+        "transferred",
         "draft",
         "under_review",
         "awaiting",
@@ -661,6 +664,51 @@ def test_hidden_and_journey_api_are_tenant_scoped(tmp_path):
     assert bob_client.get(f"/api/journeys/{journey['id']}").status_code == 404
 
 
+def test_changed_view_includes_only_visible_unacknowledged_cards(tmp_path):
+    repo, _, _, app = build(tmp_path)
+    owner = add_user(repo, "alice@example.test")
+    config = repo.create_journal_config(
+        owner, {"journal_name": "Journal", "journal_url": "https://example.test", "username": "a"}
+    )
+    for key in ("EARLY", "LATE", "READ", "HIDDEN", "SINGLE"):
+        repo.save_manuscript(
+            owner,
+            config,
+            {
+                "original_id": key,
+                "manuscript_id": key,
+                "status": "Under Review",
+                "submitted_date": "2026-01-01" if key == "EARLY" else "2026-02-01",
+            },
+        )
+    repo.set_hidden(owner, "HIDDEN", True)
+    repo.acknowledge(owner, "READ")
+    repo.acknowledge(owner, "LATE")
+    journey = repo.create_submission_journey(owner, ["EARLY", "LATE"])
+    client = TestClient(app)
+    home = html_login(client, "alice@example.test")
+    assert (
+        home.text.index('href="/?view=starred"')
+        < home.text.index('href="/?view=changed"')
+        < home.text.index('href="/?view=hidden"')
+    )
+    assert BeautifulSoup(home.text, "html.parser").select_one("#newCount").parent["href"] == "/?view=changed"
+    page = BeautifulSoup(client.get("/?view=changed").text, "html.parser")
+    assert page.select_one('nav [aria-current="page"]').text.strip() == "有新状态"
+    assert {card["data-original-id"] for card in page.select(".manuscript-card")} == {"SINGLE", "LATE"}
+    assert page.select_one('tr[data-original-id="LATE"] button[data-do="unread"]')
+    grouped = next(c for c in json.loads(page.select_one("#deskData").string) if c["journey_id"])
+    assert [m["original_id"] for m in grouped["members"] if m["unread"]] == ["EARLY"]
+    headers = {"X-CSRF-Token": session_csrf(client)}
+    assert client.post(f"/api/journeys/{journey['id']}/acknowledge", headers=headers).is_success
+    assert 'data-original-id="LATE"' not in client.get("/?view=changed").text
+    assert client.post("/api/manuscripts/SINGLE/acknowledge", headers=headers).is_success
+    empty = client.get("/?view=changed").text
+    assert "没有待确认的新状态" in empty and "确认全部" not in empty
+    assert BeautifulSoup(empty, "html.parser").select_one("#newCount").text == "0"
+    assert 'data-original-id="SINGLE"' in client.get("/?view=all").text
+
+
 def test_manuscript_navigation_includes_ongoing_and_hidden(tmp_path):
     repo, _, _, app = build(tmp_path)
     owner = add_user(repo, "alice@example.test")
@@ -708,22 +756,20 @@ def test_manuscript_navigation_includes_ongoing_and_hidden(tmp_path):
     assert 'href="/journeys"' in page.text
     assert 'id="journeyModal"' not in page.text and 'id="createJourneyBtn"' not in page.text
     assert "openJourneyEditor" not in page.text
-    assert "隐藏这次投稿？以后仍会继续抓取" in page.text
+    desk_script = (Path(__file__).parents[1] / "src/manuscript_desk/static/ui/desk.js").read_text()
+    assert "隐藏这次投稿？以后仍会继续抓取" in desk_script
     assert 'data-filter-scope="latest"' in page.text
     assert 'data-filter-scope="any"' in page.text
     assert "只看最新" in page.text and "任一投稿" in page.text
-    assert "data-journey-members=" in page.text
-    assert 'data-manuscript-id="ACTIVE"' in page.text
-    filter_script = (Path(__file__).parents[1] / "src/manuscript_desk/static/ui/manuscripts.js").read_text()
-    assert "card.dataset.searchText || card.dataset.title" not in filter_script
-    assert "card.dataset.title || ''" in filter_script
-    assert (
-        "查看 {{ member.title or member.manuscript_id }} 的状态时间轴"
-        in (Path(__file__).parents[1] / "src/manuscript_desk/templates/index.html").read_text()
-    )
-    assert (
-        ">时间轴</button>" not in (Path(__file__).parents[1] / "src/manuscript_desk/templates/index.html").read_text()
-    )
+    soup = BeautifulSoup(page.text, "html.parser")
+    assert len(soup.select("table.desk-table tbody tr")) == 1
+    assert soup.select_one('tr[data-manuscript-id="ACTIVE"] [data-do="detail"]').text == "Active"
+    assert soup.select_one("dialog#detailDialog #timeline")
+    assert soup.select_one('dialog#detailDialog [data-do="prev"]')
+    assert soup.select_one('dialog#detailDialog [data-do="next"]')
+    assert soup.select_one('[data-order="recent"]') and soup.select_one('[data-order="journal"]')
+    assert "generateManuscriptTimeline(res.history, current.original_id)" in desk_script
+    assert not soup.select("tbody .collapse")
 
 
 def test_manuscript_update_buttons_and_automation_tabs_are_accessible():
@@ -733,8 +779,10 @@ def test_manuscript_update_buttons_and_automation_tabs_are_accessible():
     automation_script = (root / "src/manuscript_desk/static/automation.js").read_text()
 
     assert manuscript_template.count("journal-update-btn") >= 2
-    assert "manualUpdate({{ manuscript.journal_config_id | tojson }}, this)" in manuscript_template
-    assert "manualUpdate({{ member.journal_config_id | tojson }}, this)" in manuscript_template
+    script = (root / "src/manuscript_desk/static/ui/desk.js").read_text()
+    assert 'data-do="update"' in manuscript_template
+    assert "manualUpdate(m.journal_config_id, b)" in script
+    assert "detail.open ? member : c.members.at(-1)" in script
     assert (
         "JSON.stringify({update_scope: 'journal', journal_config_ids: [Number(journalConfigId)]})"
         in manuscript_template
@@ -882,6 +930,77 @@ def test_manual_update_enqueue_and_status(tmp_path):
     assert second["request_id"] == first["request_id"]
     status = client.get("/api/update/status").json()
     assert status["active"] is True and status["phase"] == "queued"
+
+
+def test_update_workspace_scopes_and_query_history(tmp_path):
+    repo, _, _, app = build(tmp_path)
+    owner = add_user(repo, "alice@example.test")
+    other = add_user(repo, "bob@example.test")
+
+    def config(name, user=owner, enabled=True):
+        return repo.create_journal_config(
+            user,
+            {
+                "journal_name": name,
+                "journal_url": "https://example.test/" + name,
+                "username": "private-login",
+                "credential_ref": "private-ref",
+                "enabled": enabled,
+            },
+        )
+
+    active = config("WorkingOnly")
+    starred = config("StarOnly")
+    disabled = config("Disabled", enabled=False)
+    hidden = config("HiddenOnly")
+    config("OtherTenant", other)
+    for key, journal, status in [
+        ("A", active, "Under Review"),
+        ("B", active, "Revision"),
+        ("C", starred, "Reject"),
+        ("D", disabled, "Revision"),
+        ("E", hidden, "Revision"),
+    ]:
+        repo.save_manuscript(owner, journal, {"original_id": key, "manuscript_id": key, "status": status})
+        if key in "CDE":
+            repo.toggle_star(owner, key)
+    repo.set_hidden(owner, "E", True)
+    repo.persist_journal_result(owner, active, {"outcome": "verified_empty"})
+    repo.persist_journal_result(owner, active, {"outcome": "failed", "error_code": "provider_login_failed"})
+    client = TestClient(app)
+    assert client.get("/updates", follow_redirects=False).headers["location"] == "/login"
+    html_login(client, "alice@example.test")
+    html = client.get("/updates").text
+    assert all(value not in html for value in ("private-ref", "private-login", "OtherTenant"))
+    page = BeautifulSoup(html, "html.parser")
+    assert page.select_one('[aria-labelledby="nav-workflow"] a[aria-current="page"]')["href"] == "/updates"
+    assert page.select_one(f'button[data-journal="{disabled}"]').has_attr("disabled")
+    assert "查询失败" in page.select_one(f'button[data-journal="{active}"]').parent.text
+    assert len(page.select('[data-scope="journal"]')) == 4
+    assert client.post("/api/update", json={"update_scope": "working"}).status_code == 403
+    headers = {"X-CSRF-Token": session_csrf(client)}
+
+    def start(scope, **kwargs):
+        return client.post("/api/update", json={"update_scope": scope, **kwargs}, headers=headers)
+
+    assert start("working", journal_config_ids=[starred]).status_code == 400
+    assert start("starred", journal_config_ids=[active]).status_code == 400
+    assert start("journal", journal_config_ids=[disabled]).status_code == 409
+    for scope, expected in [("working", [active]), ("starred", [starred]), ("all", None)]:
+        response = start(scope)
+        assert response.status_code == 202
+        assert start(scope).json()["created"] is False
+        if scope == "working":
+            assert start("starred").status_code == 409
+        assert 'data-active="true"' in client.get("/updates").text
+        claim = repo.claim_next_run(owner, "worker")
+        assert claim["payload"]["update_scope"] == scope
+        assert claim["payload"].get("journal_config_ids") == expected
+        run = repo.start_claimed_run(owner, claim["id"], "worker")
+        repo.finish_run(owner, run, "success")
+    repo.toggle_star(owner, "C")
+    assert start("starred").status_code == 409
+    assert repo.active_update_request(owner) is None
 
 
 def test_manual_journal_update_is_scoped_and_tenant_safe(tmp_path):
@@ -1148,6 +1267,39 @@ def test_automation_runs_api_uses_job_or_request_kind(tmp_path):
     assert "summary_json" not in script
     assert "data-run-summary" not in script
     assert "部分完成" in script and "没有发现变化" in script
+
+
+def test_shortcut_check_age_and_title_length(tmp_path):
+    repo, _, _, app = build(tmp_path)
+    owner = add_user(repo, "alice@example.test")
+    config = repo.create_journal_config(
+        owner, {"journal_name": "Journal", "journal_url": "https://example.test", "username": "a"}
+    )
+    repo.create_api_token(owner, "test-read", "test", ["working:read", "starred:read"])
+    now = datetime.now(timezone.utc)
+    first = (now - timedelta(days=4, hours=2)).isoformat()
+    latest = (now - timedelta(minutes=15, seconds=5)).isoformat()
+    title = "An international comparison of cities"
+    paper = {"original_id": "A", "manuscript_id": "A", "title": title, "status": "Under Review"}
+    repo.save_manuscript(owner, config, dict(paper, recorded_at=first))
+    repo.toggle_star(owner, "A")
+    repo.save_manuscript(owner, config, dict(paper, recorded_at=latest))
+    repo.persist_journal_result(owner, config, {"outcome": "failed"})
+    client = TestClient(app)
+    for route in ("working", "starred"):
+        page = BeautifulSoup(client.get(f"/{route}?api=test-read").text, "html.parser")
+        assert [th.text for th in page.select("th")][-2:] == ["Updated", "Last Checked"]
+        cells = page.select("tbody td")
+        assert cells[2]["title"] == title and cells[2].text == title[:20] + "…"
+        assert cells[4]["title"] == first and cells[4].text == "4 days ago"
+        assert cells[5]["title"] == latest and cells[5].text == "15 minutes ago"
+    for minutes, short in enumerate(("12345678901234567890", "一二三四五六七八九十", "One two three four")):
+        checked = (now - timedelta(minutes=10 - minutes)).isoformat()
+        repo.save_manuscript(owner, config, dict(paper, title=short, recorded_at=checked))
+        page = BeautifulSoup(client.get("/working?api=test-read").text, "html.parser")
+        assert page.select_one("td.tt").text == short
+    assert _time_ago((now - timedelta(hours=1, minutes=5)).isoformat(), subday=True) == "1 hour ago"
+    assert _time_ago(None, subday=True) == ""
 
 
 def test_shortcut_token_links_are_persisted_and_scoped(tmp_path):
@@ -1447,7 +1599,7 @@ def test_ongoing_retains_new_decisions_until_acknowledged(tmp_path, decision):
     repo.save_manuscript(
         owner, config_id, dict(record, status=decision, detailed_status=decision, recorded_at="2026-01-02 00:00:00")
     )
-    for path in ("/", "/?view=ongoing", "/?view=all"):
+    for path in ("/", "/?view=ongoing", "/?view=all", "/?view=changed"):
         page = client.get(path)
         assert 'data-manuscript-id="CHANGED"' in page.text
         assert 'data-status-changed="true"' in page.text
@@ -1561,3 +1713,116 @@ def test_update_status_explains_persistence_conflict_without_raw_details():
     assert "PRIVATE" not in str(status)
     script = (Path(__file__).parents[1] / "src/manuscript_desk/static/automation.js").read_text()
     assert "persistence_conflict: '期刊数据保存冲突，本次更新未保存，原有数据已保留'" in script
+
+
+def test_regroup_merge_move_undo_owner_and_conflict(tmp_path):
+    repo, _, _, app = build(tmp_path)
+    owner = add_user(repo, "alice@example.test")
+    other = add_user(repo, "bob@example.test")
+
+    def seed(user, ids):
+        config = repo.create_journal_config(
+            user, {"journal_name": "Example", "journal_url": "https://example.test", "username": "a"}
+        )
+        for n, mid in enumerate(ids):
+            repo.save_manuscript(
+                user,
+                config,
+                {
+                    "original_id": mid,
+                    "manuscript_id": mid,
+                    "title": f"Record {mid}",
+                    "submitted_date": f"2026-01-0{n + 1}",
+                    "status": "Revision",
+                },
+            )
+
+    seed(owner, "ABCDE")
+    seed(other, "ABX")
+    repo.toggle_star(owner, "A")
+    repo.set_hidden(owner, "B", True)
+    repo.acknowledge(owner, "C")
+    a = repo.create_submission_journey(owner, ["A", "B"])
+    b = repo.create_submission_journey(owner, ["C", "D"])
+    client = TestClient(app)
+    html_login(client, "alice@example.test")
+    headers = {"X-CSRF-Token": session_csrf(client)}
+    path = "/api/journey-regroup"
+
+    def post(plan):
+        return client.post(path, json=plan, headers=headers)
+
+    def snap(group):
+        return {"id": group["id"], "revision": group["revision"], "ids": [m["original_id"] for m in group["members"]]}
+
+    def groups():
+        return {tuple(m["original_id"] for m in j["members"]) for j in repo.list_submission_journeys(owner)}
+
+    assert len(BeautifulSoup(client.get("/journeys").text, "html.parser").select("tbody tr")) == 2
+    assert len(BeautifulSoup(client.get("/journeys?view=singles").text, "html.parser").select("tbody tr")) == 1
+    plan = {"before": [snap(a), snap(b), {"ids": ["E"]}], "after": [list("DCBAE")]}
+    assert client.post(path, json=plan).status_code == 403
+    for invalid in (
+        None,
+        {},
+        dict(plan, after=[["A"]]),
+        dict(plan, after=[list("ABCDEE")]),
+        dict(plan, before=[{"ids": [{}]}]),
+    ):
+        assert post(invalid).status_code == 400
+    assert post({"before": [{"ids": ["E"]}, {"ids": ["X"]}], "after": [["E", "X"]]}).status_code == 404
+    assert post({"before": [{"ids": ["E"]}, {"ids": ["A"]}], "after": [["E", "A"]]}).status_code == 409
+    assert post({"before": [dict(snap(a), ids=["A"]), {"ids": ["E"]}], "after": [["A", "E"]]}).status_code == 409
+    result = post(plan)
+    assert result.status_code == 200
+    assert groups() == {tuple("ABCDE")}
+    assert post(plan).status_code in (409, 404)
+    undo = result.json()["undo"]
+    assert post(undo).status_code == 200
+    assert groups() == {("A", "B"), ("C", "D")}
+    assert post(undo).status_code == 409
+    current = [snap(j) for j in repo.list_submission_journeys(owner)]
+    result = post({"before": current, "after": [["A"], list("CDB")]})
+    assert result.status_code == 200 and groups() == {tuple("BCD")}
+    split = post({"before": result.json()["undo"]["before"], "after": [[i] for i in "ABCD"]})
+    assert split.status_code == 200 and groups() == set()
+    assert repo.hidden_ids(owner) == {"B"} and repo.starred_ids(owner) == {"A"}
+    assert "C" not in repo.changed_status_ids(owner)
+    assert len(repo.latest_manuscripts(owner, visibility="all")) == 5
+    assert len(repo.latest_manuscripts(other, visibility="all")) == 3
+    assert not repo.list_submission_journeys(other)
+
+
+def test_batch_and_regroup_roll_back_on_failure(tmp_path):
+    repo, _, _, app = build(tmp_path)
+    owner = add_user(repo, "alice@example.test")
+    config = repo.create_journal_config(
+        owner, {"journal_name": "J", "journal_url": "https://example.test", "username": "a"}
+    )
+    for mid in "ABCD":
+        repo.save_manuscript(owner, config, {"original_id": mid, "manuscript_id": mid})
+    j = repo.create_submission_journey(owner, ["A", "B"])
+    snapshot = {"id": j["id"], "ids": ["A", "B"], "revision": j["revision"]}
+    with repo.connection() as conn:
+        conn.execute(
+            "CREATE TRIGGER synthetic_failure BEFORE INSERT ON submission_journey_members WHEN NEW.original_id='C' BEGIN SELECT RAISE(ABORT,'fixture'); END"
+        )
+    client = TestClient(app)
+    html_login(client, "alice@example.test")
+    headers = {"X-CSRF-Token": session_csrf(client)}
+    plan = {"before": [snapshot, {"ids": ["C"]}], "after": [list("ABC")]}
+    assert client.post("/api/journey-regroup", json=plan, headers=headers).status_code == 409
+    assert repo.submission_journey(owner, j["id"]) == j
+    path = "/api/manuscript-batch"
+
+    def batch(action, ids, groups=None):
+        return client.post(path, json={"action": action, "ids": list(ids), "groups": groups}, headers=headers)
+
+    assert client.post(path, json={"action": "star", "ids": ["A"]}).status_code == 403
+    assert batch("star", "AX").status_code == 404 and not repo.starred_ids(owner)
+    assert batch("star", "AB").is_success and repo.starred_ids(owner) == set("AB")
+    assert batch("unstar", "B").is_success and repo.starred_ids(owner) == {"A"}
+    assert batch("hide", "AC").status_code == 409 and not repo.hidden_ids(owner)
+    assert batch("hide", "ABC", [snapshot]).is_success
+    assert repo.hidden_ids(owner) == {"C"} and repo.effectively_hidden_ids(owner) == set("ABC")
+    assert client.post("/api/journey-regroup", json=plan, headers=headers).status_code == 409

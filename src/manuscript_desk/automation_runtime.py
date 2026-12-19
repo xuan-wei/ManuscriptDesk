@@ -269,7 +269,7 @@ class AutomationRuntime:
         normalized = (status or "").casefold()
         if "accept" in normalized:
             return "#166534", "#dcfce7"
-        if "reject" in normalized:
+        if "reject" in normalized or normalized == "submission transferred":
             return "#991b1b", "#fee2e2"
         if "revision" in normalized or "revise" in normalized:
             return "#92400e", "#fef3c7"
