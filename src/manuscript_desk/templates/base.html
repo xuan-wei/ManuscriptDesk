@@ -6,7 +6,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>{% block title %}{{ app_name }}{% endblock %}</title>
   <meta name="csrf-token" content="{{ csrf_token | default('', true) }}">
-  <link rel="stylesheet" href="/static/ui/shell.css">
+  <link rel="stylesheet" href="/static/ui/shell.css?v=runs1">
   <link rel="stylesheet" href="/static/ui/account.css">
   {% block head %}{% endblock %}
 </head>
@@ -36,23 +36,28 @@
       </section>
       {% else %}
       <section class="app-nav-group" aria-labelledby="nav-manuscripts">
-        <h2 id="nav-manuscripts">稿件</h2>
+        <h2 id="nav-manuscripts">稿件管理</h2>
         {{ nav_link(request, 'manuscripts', '/?view=all', '全部稿件', 'papers') }}
         {{ nav_link(request, 'ongoing', '/?view=ongoing', '进行中', 'clock') }}
         {{ nav_link(request, 'starred', '/?view=starred', '标星稿件', 'star') }}
         {{ nav_link(request, 'changed', '/?view=changed', '有新状态', 'activity') }}
         {{ nav_link(request, 'hidden', '/?view=hidden', '隐藏稿件', 'archive') }}
-        {{ nav_link(request, '/journeys', '/journeys', '投稿历程管理', 'link') }}
+        {{ nav_link(request, '/journeys', '/journeys', '投稿历程', 'link') }}
       </section>
       <section class="app-nav-group" aria-labelledby="nav-workflow">
-        <h2 id="nav-workflow">工作流</h2>
+        <h2 id="nav-workflow">更新与通知</h2>
         {{ nav_link(request, '/updates', '/updates', '期刊更新', 'refresh') }}
-        {{ nav_link(request, '/automation', '/automation', '自动化', 'clock') }}
-        {{ nav_link(request, '/shortcuts', '/shortcuts', '快捷指令', 'link') }}
-        {{ nav_link(request, '/config', '/config', '期刊配置', 'settings') }}
+        {{ nav_link(request, '/automation', '/automation', '定时任务', 'calendar') }}
+        {{ nav_link(request, '/shortcuts', '/shortcuts', '快捷指令', 'bolt') }}
+      </section>
+      <section class="app-nav-group" aria-labelledby="nav-runs">
+        <h2 id="nav-runs">运行记录</h2>
+        {{ nav_link(request, '/runs/latest', '/runs/latest', '最新运行', 'pulse') }}
+        {{ nav_link(request, '/runs', '/runs', '运行日志', 'history') }}
       </section>
       <section class="app-nav-group" aria-labelledby="nav-account">
-        <h2 id="nav-account">账号</h2>
+        <h2 id="nav-account">设置</h2>
+        {{ nav_link(request, '/config', '/config', '期刊配置', 'settings') }}
         {{ nav_link(request, '/profile', '/profile', '个人资料', 'user') }}
       </section>
       {% endif %}

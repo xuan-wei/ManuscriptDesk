@@ -1,6 +1,9 @@
 import hashlib
 import json
 import sqlite3
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -101,6 +104,7 @@ def test_tracking_retries_browser_crash_once_with_fresh_tracker(tmp_path):
     summary = TrackingService(repo, secrets, provider_factory=factory).track_journals(TenantRunContext(alice, alice))
 
     assert summary["result"] == "success"
+    assert summary["automatic_retries"] == summary["recovered_journals"] == 1
     assert len(trackers) == 2 and all(tracker.closed for tracker in trackers)
     assert [row["original_id"] for row in repo.latest_manuscripts(alice)] == ["OK"]
 
@@ -131,6 +135,7 @@ def test_tracking_retries_provider_unavailable_once_with_fresh_tracker(tmp_path)
     summary = TrackingService(repo, secrets, provider_factory=factory).track_journals(TenantRunContext(alice, alice))
 
     assert summary["result"] == "success"
+    assert summary["automatic_retries"] == summary["recovered_journals"] == 1
     assert len(trackers) == 2 and all(tracker.closed for tracker in trackers)
     with repo.connection() as conn:
         assert conn.execute("SELECT COUNT(*) FROM query_logs WHERE owner_user_id=?", (alice,)).fetchone()[0] == 1
@@ -188,6 +193,7 @@ def test_tracking_retries_browser_timeout_once_with_fresh_tracker(tmp_path):
     summary = TrackingService(repo, secrets, provider_factory=factory).track_journals(TenantRunContext(alice, alice))
 
     assert summary["result"] == "success"
+    assert summary["automatic_retries"] == summary["recovered_journals"] == 1
     assert len(trackers) == 2 and all(tracker.closed for tracker in trackers)
 
 
@@ -237,6 +243,7 @@ def test_tracking_contract_error_is_terminal_and_carries_diagnostic(tmp_path):
         "code": "tracking_failed",
         "diagnostic_code": "provider_table_headers_changed",
         "journal_name": "Layout Journal",
+        "retry_count": 0,
     }
     rendered = json.dumps(item["summary"])
     assert "missing_headers" not in rendered and "TimeoutException" not in rendered
@@ -294,7 +301,7 @@ def test_tracking_worker_default_is_two_and_configuration_is_bounded(monkeypatch
     monkeypatch.delenv("MANUSCRIPT_DESK_MAX_BROWSER_WORKERS", raising=False)
     assert TrackingService(repo, secrets).max_workers == 2
     monkeypatch.setenv("MANUSCRIPT_DESK_MAX_BROWSER_WORKERS", "99")
-    assert TrackingService(repo, secrets).max_workers == 8
+    assert TrackingService(repo, secrets).max_workers == 10
     assert TrackingService(repo, secrets, max_workers=0).max_workers == 1
 
 
@@ -383,7 +390,8 @@ def test_journal_update_payload_and_coverage_are_tenant_scoped(tmp_path):
         payload={"update_scope": "journal", "journal_config_ids": [second]},
     )
     assert same["coverage"] == "same"
-    assert different["coverage"] == "different"
+    assert different["coverage"] == "extended" and different["added"] == 1
+    assert [r["journal_config_id"] for r in repo.active_update_request(alice)["queue"]] == [first, second]
     with pytest.raises(ValueError):
         repo._normalize_run_payload(alice, "update", {"update_scope": "journal", "journal_config_ids": []})
     with pytest.raises(ValueError):
@@ -392,24 +400,44 @@ def test_journal_update_payload_and_coverage_are_tenant_scoped(tmp_path):
         repo._normalize_run_payload(alice, "update", {"update_scope": "journal", "journal_config_ids": [foreign]})
 
 
-def test_runtime_executes_only_persisted_journal_target(tmp_path):
-    repo, secrets, alice, _ = setup(tmp_path)
-    first = config(repo, secrets, alice, "First")
-    second = config(repo, secrets, alice, "Second")
-    RecordingProvider.fetched = []
-    runtime = AutomationRuntime(repo, secrets, "https://desk.example.test")
-    runtime.tracking = TrackingService(repo, secrets, provider_factory=lambda provider, headless: RecordingProvider())
-
-    summary = runtime._run_update(
-        alice,
-        {"id": 43, "payload": {"update_scope": "journal", "journal_config_ids": [first]}},
-        101,
+def enqueue_update(repo, owner, ids=None, scope="selected"):
+    return repo.enqueue_run(
+        owner,
+        "update",
+        datetime.now(timezone.utc).isoformat(),
+        payload={"update_scope": scope, "journal_config_ids": ids} if ids else None,
     )
 
+
+def wait_until(fn):
+    deadline = time.monotonic() + 6
+    while time.monotonic() < deadline:
+        if value := fn():
+            return value
+        time.sleep(0.02)
+    raise AssertionError("timed out waiting for queue")
+
+
+def run_batch(runtime, owner, req):
+    try:
+        runtime.start()
+        wait_until(lambda: not runtime.repository.active_update_request(owner))
+        return runtime.repository.get_run_request(owner, req["request"]["id"])["summary"]
+    finally:
+        runtime.stop()
+
+
+@pytest.mark.parametrize("scope", ["journal", "working"])
+def test_runtime_executes_only_persisted_journal_target(tmp_path, scope):
+    repo, secrets, alice, _ = setup(tmp_path)
+    first = config(repo, secrets, alice, "First")
+    config(repo, secrets, alice, "Second")
+    RecordingProvider.fetched = []
+    runtime = AutomationRuntime(repo, secrets, "https://desk.example.test")
+    runtime.tracking = TrackingService(repo, secrets, provider_factory=lambda *_: RecordingProvider())
+    summary = run_batch(runtime, alice, enqueue_update(repo, alice, [first], scope))
     assert RecordingProvider.fetched == [first]
-    assert second not in RecordingProvider.fetched
-    assert summary["update_scope"] == "journal"
-    assert summary["requested_journals"] == 1
+    assert summary["update_scope"] == scope and summary["requested_journals"] == 1
 
 
 def test_working_items_and_update_target_use_visible_ongoing_manuscripts(tmp_path):
@@ -491,26 +519,6 @@ def test_working_update_payload_is_scoped_and_covered_by_all(tmp_path):
     assert all_request["created"] is True and covered["coverage"] == "superset"
 
 
-def test_runtime_executes_persisted_working_target(tmp_path):
-    repo, secrets, alice, _ = setup(tmp_path)
-    first = config(repo, secrets, alice, "First")
-    second = config(repo, secrets, alice, "Second")
-    RecordingProvider.fetched = []
-    runtime = AutomationRuntime(repo, secrets, "https://desk.example.test")
-    runtime.tracking = TrackingService(repo, secrets, provider_factory=lambda provider, headless: RecordingProvider())
-    claimed = {
-        "id": 41,
-        "payload": {"update_scope": "working", "journal_config_ids": [first]},
-    }
-
-    summary = runtime._run_update(alice, claimed, 99)
-
-    assert RecordingProvider.fetched == [first]
-    assert second not in RecordingProvider.fetched
-    assert summary["update_scope"] == "working"
-    assert summary["requested_journals"] == 1
-
-
 def test_working_update_without_enabled_target_reports_working_reason(tmp_path):
     repo, secrets, alice, _ = setup(tmp_path)
     config_id = config(repo, secrets, alice, "Disabled")
@@ -520,14 +528,7 @@ def test_working_update_without_enabled_target_reports_working_reason(tmp_path):
             (config_id, alice),
         )
     runtime = AutomationRuntime(repo, secrets, "https://desk.example.test")
-    summary = runtime._run_update(
-        alice,
-        {
-            "id": 42,
-            "payload": {"update_scope": "working", "journal_config_ids": [config_id]},
-        },
-        100,
-    )
+    summary = run_batch(runtime, alice, enqueue_update(repo, alice, [config_id], "working"))
     assert summary["result"] == "no_changes"
     assert summary["reason"] == "no_enabled_working_journals"
     assert summary["update_scope"] == "working"
@@ -1111,7 +1112,7 @@ def test_persistence_conflict_isolated_and_projected_safely(tmp_path, caplog):
     ]
     repo.finish_run(alice, run_id, "partial", result)
     summary = repo.get_run_request(alice, request["id"])["summary"]
-    assert summary["failures"] == [{"code": "persistence_conflict", "journal_name": "Bad Journal"}]
+    assert summary["failures"] == [{"code": "persistence_conflict", "journal_name": "Bad Journal", "retry_count": 0}]
     assert summary["total_manuscripts"] == 1
     assert "persistence_conflict" in caplog.text
     assert "UNIQUE constraint" not in caplog.text and "ROLLBACK" not in caplog.text
@@ -1243,3 +1244,217 @@ def test_config_deleted_during_tracking_does_not_discard_other_results(tmp_path,
     assert "test-password" not in caplog.text
     with repo.connection() as conn:
         assert conn.execute("SELECT count(*) FROM query_logs").fetchone()[0] == 1
+
+
+def test_retry_scope_runtime_and_timeout_history(tmp_path):
+    repo, secrets, owner, _ = setup(tmp_path)
+    config(repo, secrets, owner, "Already updated")
+    failed = config(repo, secrets, owner, "Timeout Journal")
+    attempts = []
+
+    class Failing(FakeProvider):
+        def fetch(self, cfg, credentials):
+            attempts.append(cfg["id"])
+            raise BrowserTimeoutError(TrackingDiagnosticCode.PROVIDER_LOGIN_RESPONSE_TIMEOUT)
+
+    runtime = AutomationRuntime(repo, secrets, "https://example.test")
+    runtime.tracking = TrackingService(repo, secrets, provider_factory=lambda *_: Failing())
+    req = enqueue_update(repo, owner, [failed], "failed")
+    summary = run_batch(runtime, owner, req)
+    assert attempts == [failed, failed] and summary["failed_journals"] == 1
+    assert summary["automatic_retries"] == 1 and summary["recovered_journals"] == 0
+    assert summary["update_scope"] == "failed" and summary["failures"][0]["retry_count"] == 1
+    assert summary["failures"][0]["diagnostic_code"] == "provider_login_response_timeout"
+    with repo.connection() as conn:
+        conn.execute("UPDATE journal_configs SET enabled=0 WHERE id=?", (failed,))
+    another = AutomationRuntime(repo, secrets, "https://example.test")
+    another.tracking = runtime.tracking
+    assert (
+        run_batch(another, owner, enqueue_update(repo, owner, [failed], "failed"))["attempted_journals"] == 0
+        and len(attempts) == 2
+    )
+
+
+def test_scheduler_reports_actual_runtime_lifecycle(tmp_path):
+    repo, secrets, _, _ = setup(tmp_path)
+    runtime = AutomationRuntime(repo, secrets, "https://example.test")
+    assert not runtime.is_running
+    try:
+        runtime.start()
+        assert runtime.is_running
+    finally:
+        runtime.stop()
+    assert not runtime.is_running
+
+
+def test_live_append_overlap_and_global_browser_limit(tmp_path):
+    repo, store, alice, bob = setup(tmp_path)
+    a, b, c, d = [config(repo, store, alice, n) for n in "ABCD"]
+    other = config(repo, store, bob, "A")
+    gates = {i: threading.Event() for i in [a, b, c, d, other]}
+    calls = []
+
+    class Slow(FakeProvider):
+        def fetch(self, cfg, credentials):
+            i = cfg["id"]
+            calls.append(i)
+            assert gates[i].wait(12)
+            if i == c:
+                raise ProviderLoginError("unsafe exception text")
+            return [{"original_id": str(i), "manuscript_id": str(i), "title": "private manuscript"}]
+
+    runtime = AutomationRuntime(repo, store, "https://example.test")
+    runtime.tracking = TrackingService(repo, store, max_workers=2, provider_factory=lambda *_: Slow())
+    first = enqueue_update(repo, alice, [a], "journal")["request"]["id"]
+    try:
+        runtime.start()
+        wait_until(lambda: calls == [a])
+        second = enqueue_update(repo, alice, [b], "journal")
+        assert second["request"]["id"] == first and second["added"] == 1
+        wait_until(lambda: calls == [a, b])
+        overlap = enqueue_update(repo, alice, [b, c, c])
+        assert (overlap["added"], overlap["reused"]) == (1, 1)
+        assert enqueue_update(repo, alice)["added"] == 1
+        assert enqueue_update(repo, alice, [a])["added"] == 0
+        enqueue_update(repo, bob, [other])
+        assert [r["state"] for r in repo.active_update_request(alice)["queue"]] == [
+            "running",
+            "running",
+            "queued",
+            "queued",
+        ]
+        gates[b].set()
+        wait_until(lambda: len(calls) == 3)
+        assert enqueue_update(repo, alice, [b])["reused"] == 1
+        assert len(repo.latest_manuscripts(alice)) == 1
+        gates[calls[-1]].set()
+        wait_until(lambda: len(calls) == 4)
+        assert other in calls
+        for gate in gates.values():
+            gate.set()
+        wait_until(lambda: not repo.active_update_request(alice) and not repo.active_update_request(bob))
+        assert sorted(calls) == sorted(gates)
+        result = repo.get_run_request(alice, first)
+        assert result["result"] == "partial" and result["summary"]["successful_journals"] == 3
+        assert result["summary"]["update_scope"] == "mixed"
+        assert repo.list_automation_runs(alice)[0]["retry_targets"] == [{"config_id": c, "name": "C"}]
+        assert repo.get_run_request(bob, first) is None
+        assert "private manuscript" not in str(result) and "unsafe exception" not in str(result)
+        assert "claim_token" not in result
+    finally:
+        for gate in gates.values():
+            gate.set()
+        runtime.stop()
+    assert enqueue_update(repo, alice, [a])["created"]
+
+
+def test_ten_browser_slots_and_racing_submissions(tmp_path):
+    repo, store, owner, _ = setup(tmp_path)
+    ids = [config(repo, store, owner, str(i)) for i in range(12)]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        enqueues = list(pool.map(lambda i: enqueue_update(repo, owner, [ids[i], ids[(i + 1) % 12]]), range(12)))
+    assert sum(r["added"] for r in enqueues) == 12 and sum(r["created"] for r in enqueues) == 1
+    gate = threading.Event()
+    calls = []
+
+    class Slow(FakeProvider):
+        def fetch(self, cfg, credentials):
+            calls.append(cfg["id"])
+            gate.wait(10)
+            return [{"original_id": str(cfg["id"]), "manuscript_id": str(cfg["id"])}]
+
+    runtime = AutomationRuntime(repo, store, "https://example.test")
+    runtime.tracking = TrackingService(repo, store, max_workers=10, provider_factory=lambda *_: Slow())
+    try:
+        runtime.start()
+        wait_until(lambda: len(calls) == 10)
+        queue = repo.active_update_request(owner)["queue"]
+        assert [j["state"] for j in queue].count("queued") == 2
+        assert enqueue_update(repo, owner)["reused"] == 12
+        gate.set()
+        wait_until(lambda: not repo.active_update_request(owner))
+        assert sorted(calls) == ids
+        assert repo.list_automation_runs(owner)[0]["summary"]["successful_journals"] == 12
+    finally:
+        gate.set()
+        runtime.stop()
+
+
+def test_checkpoint_takeover_fences_late_result_and_resumes_remaining(tmp_path):
+    repo, store, owner, _ = setup(tmp_path)
+    a, b = [config(repo, store, owner, n) for n in "AB"]
+    rid = enqueue_update(repo, owner)["request"]["id"]
+    first = repo.claim_next_run(owner, "worker-a")
+    token = first["claim_token"]
+    run = repo.start_claimed_run(owner, rid, "worker-a", token)
+    result = {
+        "success": True,
+        "manuscripts": [{"original_id": "a", "manuscript_id": "a", "recorded_at": "2025-01-01 01:00:00"}],
+    }
+    assert repo.dispatch_journal(owner, rid, token, run)[1]["id"] == a
+    repo.checkpoint_journal(owner, rid, token, a, result)
+    assert repo.dispatch_journal(owner, rid, token, run)[1]["id"] == b
+    with repo.connection() as conn:
+        conn.execute("UPDATE automation_run_requests SET lease_expires_at='2000-01-01' WHERE id=?", (rid,))
+    claimed = repo.claim_next_run(owner, "worker-b")
+    fresh = claimed["claim_token"]
+    assert repo.start_claimed_run(owner, rid, "worker-b", fresh) == run
+    assert repo.dispatch_journal(owner, rid, fresh, run)[1]["id"] == b
+    with pytest.raises(LookupError):
+        repo.checkpoint_journal(owner, rid, token, b, result)
+    repo.checkpoint_journal(owner, rid, fresh, b, result)
+    assert repo.dispatch_journal(owner, rid, fresh, run)[0] == "finished"
+    assert len(repo.list_automation_runs(owner)) == 1
+    assert repo.get_run_request(owner, rid)["summary"]["failures"][0]["code"] == "persistence_conflict"
+    with repo.connection() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM query_logs").fetchone()[0] == 2
+        assert conn.execute("SELECT COUNT(*) FROM manuscript_records").fetchone()[0] == 1
+
+
+def test_enqueue_racing_with_seal_is_never_lost(tmp_path):
+    repo, store, owner, _ = setup(tmp_path)
+    a, b = [config(repo, store, owner, n) for n in "AB"]
+    rid = enqueue_update(repo, owner, [a])["request"]["id"]
+    token = repo.claim_next_run(owner, "worker")["claim_token"]
+    run = repo.start_claimed_run(owner, rid, "worker", token)
+    repo.dispatch_journal(owner, rid, token, run)
+    repo.checkpoint_journal(owner, rid, token, a, {"success": False})
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        seal = pool.submit(repo.dispatch_journal, owner, rid, token, run)
+        add = pool.submit(enqueue_update, repo, owner, [b])
+        action = seal.result()[0]
+        assert add.result()["created"] == (action == "finished")
+    assert repo.active_update_request(owner)["queue"][-1]["journal_config_id"] == b
+
+
+def test_scheduled_update_extends_manual_and_email_waits_for_recovery(tmp_path):
+    repo, store, owner, _ = setup(tmp_path)
+    a, b = [config(repo, store, owner, n) for n in "AB"]
+    update = repo.save_automation_job(owner, {"kind": "update", "name": "Update", "cron_expression": "0 6 * * *"})
+    mail = repo.save_automation_job(
+        owner, {"kind": "email", "name": "Mail", "cron_expression": "5 6 * * *", "recipients": ["test@example.test"]}
+    )
+    runtime = AutomationRuntime(repo, store, "https://example.test")
+    rid = enqueue_update(repo, owner, [a], "journal")["request"]["id"]
+    first = repo.claim_next_run(owner, "other-worker")
+    repo.start_claimed_run(owner, rid, "other-worker", first["claim_token"])
+    runtime._enqueue_scheduled(owner, update, "update")
+    runtime._enqueue_scheduled(owner, mail, "email")
+    assert [r["journal_config_id"] for r in repo.active_update_request(owner)["queue"]] == [a, b]
+    assert not runtime._due_requests()
+    with repo.connection() as conn:
+        conn.execute("UPDATE automation_run_requests SET lease_expires_at='2000-01-01' WHERE id=?", (rid,))
+    sent = []
+
+    def send(*_):
+        sent.append(repo.active_update_request(owner) is None)
+        return "no_changes", {}
+
+    runtime.tracking = TrackingService(repo, store, provider_factory=lambda *_: RecordingProvider())
+    runtime._run_email = send
+    try:
+        runtime.start()
+        wait_until(lambda: not repo.active_email_requests(owner))
+        assert sent == [True]
+    finally:
+        runtime.stop()

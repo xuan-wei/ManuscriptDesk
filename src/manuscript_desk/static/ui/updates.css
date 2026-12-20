@@ -1,25 +1,218 @@
-.updates {padding:clamp(16px, 2.5vw, 30px)}
-.update-tools {display:flex; flex-wrap:wrap; gap:12px}
-.update-tools span {font-weight:500; padding-left:6px; border-left:1px solid currentColor}
-.updates button:disabled {opacity:.56; cursor:not-allowed}
-.updates[data-active=true] button:not([data-unavailable]) {cursor:progress}
-#update-feedback {margin:18px 0 6px; padding:10px 14px; border-radius:8px; background:var(--app-primary-soft); color:#35468c; font-size:14px}
-#update-feedback.problem {background:#fff0e4}
-.updates .problem, #update-feedback.problem {color:#933b18}
-.journal-list {list-style:none; padding:0; margin:0}
-.journal-list li {display:grid; grid-template-columns:minmax(0,1fr) minmax(210px,30%) auto; align-items:center; gap:20px; padding:18px 0; border-bottom:1px solid var(--app-border-soft)}
-.journal-name {overflow-wrap:anywhere}
-.journal-name span {color:var(--app-primary); margin-right:6px}
-.journal-list small {display:block; color:var(--app-muted); font-size:13px}
-.journal-name small {margin-top:4px}
-.journal-result {font-size:14px; font-variant-numeric:tabular-nums}
-.journal-list button {min-width:84px; color:var(--app-primary)!important}
-.updates footer {display:flex; flex-wrap:wrap; justify-content:space-between; gap:8px; font-size:13px; color:var(--app-muted); padding-top:18px}
-.updates footer a {color:var(--app-primary)}
-@media(max-width:720px){
-  .update-tools {display:grid; gap:8px}
-  .update-tools span {margin-left:auto; padding-left:12px}
-  .journal-list li {grid-template-columns:minmax(0,1fr) auto; gap:6px 10px}
-  .journal-list button {grid-area:1/2/3/3; min-width:64px}
-  .journal-result {grid-column:1}
+.updates {
+  padding: clamp(14px, 2vw, 26px);
+}
+.update-tools,
+.batch-tools,
+.queue-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+}
+.update-tools span {
+  font-weight: 500;
+  padding-left: 8px;
+  border-left: 1px solid currentColor;
+}
+.updates button:disabled {
+  opacity: 0.56;
+  cursor: not-allowed;
+}
+.queue-line {
+  margin: 16px 0 0;
+  background: var(--app-primary-soft);
+  padding: 10px 14px;
+  font-size: 14px;
+  color: #35468c;
+  border-radius: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.updates a {
+  color: var(--app-primary);
+}
+.queue-line a {
+  margin-left: auto;
+}
+#update-feedback {
+  margin: 8px 0 0;
+  font-size: 14px;
+  color: #146747;
+}
+#update-feedback:empty {
+  display: none;
+}
+.updates .problem,
+#update-feedback.problem,
+[data-state='failed'] .journal-progress strong {
+  color: #933b18;
+}
+.batch-tools {
+  padding: 12px 0 10px;
+  border-bottom: 1px solid var(--app-border);
+  font-size: 14px;
+}
+.batch-tools label {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  cursor: pointer;
+  min-height: 36px;
+}
+.updates input[type='checkbox'] {
+  accent-color: var(--app-primary);
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  cursor: pointer;
+}
+.updates :focus-visible {
+  outline: 3px solid var(--app-focus);
+  outline-offset: 3px;
+}
+#queue-help {
+  font-size: 13px;
+  color: var(--app-muted);
+  margin-left: auto;
+}
+.journal-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.journal-list li {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr) minmax(114px, 19%) minmax(172px, 23%) auto;
+  align-items: center;
+  gap: 14px;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--app-border-soft);
+  font-size: 14px;
+}
+.journal-list li[data-state='running'] {
+  background: linear-gradient(to right, transparent 28px, #f1f3fc 28px);
+  box-shadow: inset -3px 0 var(--app-primary);
+}
+.journal-name {
+  overflow-wrap: anywhere;
+}
+.journal-name span {
+  color: var(--app-primary);
+  margin-right: 6px;
+}
+.journal-list small {
+  display: block;
+  color: var(--app-muted);
+  font-size: 12px;
+  margin-top: 2px;
+}
+.journal-result,
+.journal-progress {
+  font-variant-numeric: tabular-nums;
+}
+.journal-progress strong {
+  color: var(--app-primary);
+}
+[data-state='queued'] .journal-progress strong,
+[data-state='skipped'] .journal-progress strong {
+  color: #735419;
+}
+[data-state='success'] .journal-progress strong {
+  color: #146747;
+}
+.journal-list button,
+.batch-tools button {
+  min-height: 34px;
+  padding: 6px 12px;
+  border-radius: 7px;
+  min-width: 76px;
+  color: var(--app-primary) !important;
+}
+.journal-list button {
+  margin-right: 8px;
+}
+.updates footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--app-muted);
+  padding-top: 18px;
+}
+@media (max-width: 1100px) {
+  #queue-help {
+    display: none;
+  }
+  .journal-list li {
+    gap: 9px;
+  }
+  .queue-line a {
+    margin-left: 0;
+  }
+}
+@media (max-width: 780px), (min-width: 900px) and (max-width: 1000px) {
+  .update-tools {
+    gap: 6px;
+  }
+  .update-tools button {
+    flex: 1 1 auto;
+    min-height: 40px;
+    white-space: nowrap;
+    font-size: 13px;
+    padding: 7px 9px;
+  }
+  .update-tools button:first-child {
+    flex-basis: 100%;
+  }
+  .update-tools svg {
+    display: none;
+  }
+  .queue-line {
+    gap: 5px;
+    font-size: 13px;
+    padding: 10px;
+  }
+  #queue-detail {
+    order: 3;
+    flex-basis: 100%;
+  }
+  .queue-line a {
+    margin-left: auto;
+  }
+  .journal-list li {
+    grid-template-columns: 22px minmax(0, 1fr) auto;
+    gap: 4px 8px;
+    padding: 12px 0;
+  }
+  .journal-list button {
+    grid-column: 3;
+    grid-row: 1;
+    min-width: 60px;
+    margin-right: 5px;
+    padding: 7px;
+    min-height: 40px;
+  }
+  .journal-result,
+  .journal-progress {
+    grid-column: 2/4;
+    font-size: 13px;
+  }
+  .journal-progress:empty {
+    display: none;
+  }
+  .journal-list .journal-progress small,
+  .journal-list .journal-result small {
+    display: inline;
+    margin: 0 6px 0 0;
+  }
+  .journal-progress strong {
+    margin-right: 6px;
+  }
+  .journal-list li[data-state='running'] {
+    background: #f1f3fc;
+  }
+  .updates input[type='checkbox'] {
+    width: 21px;
+    height: 21px;
+  }
 }

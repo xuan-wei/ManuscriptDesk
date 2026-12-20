@@ -1,57 +1,36 @@
 {% extends "base.html" %}
-{% block title %}自动化任务 · Manuscript Desk{% endblock %}
+{% block title %}定时任务 · Manuscript Desk{% endblock %}
 {% block body_class %}page-automation{% endblock %}
-{% block head %}<meta name="automation-csrf" content="{{ csrf_token }}"><link rel="stylesheet" href="/static/automation/automation.css"><style>.page-automation .page-shell{width:100%;margin:0}.page-automation .topbar{display:none}.page-automation .panel,.page-automation .metric{box-shadow:var(--app-shadow);border-color:var(--app-border-soft)}.page-automation dialog{z-index:1100}.page-automation dialog::backdrop{z-index:1090}</style>{% endblock %}
-{% block eyebrow %}<p class="app-eyebrow">AUTOMATION</p>{% endblock %}
-{% block page_title %}工作流{% endblock %}
-{% block page_description %}<p>查看运行记录，并管理稿件更新与邮件通知。</p>{% endblock %}
-{% block page_actions %}<button class="app-button" id="reload-jobs" type="button">重新加载任务</button>{% endblock %}
-{% block content %}<main class="page-shell">
+{% block head %}<meta name="automation-csrf" content="{{ csrf_token }}"><link rel="stylesheet" href="/static/automation/automation.css?v=runs1"><style>.page-automation .page-shell{width:100%;margin:0}.page-automation .topbar{display:none}.page-automation .panel,.page-automation .metric{box-shadow:var(--app-shadow);border-color:var(--app-border-soft)}.page-automation dialog{z-index:1100}.page-automation dialog::backdrop{z-index:1090}</style>{% endblock %}
+{% block page_title %}定时任务{% endblock %}
+{% block page_description %}<p>安排期刊更新和邮件通知，选择发信通道。设置变更会在一分钟内同步。</p>{% endblock %}
+{% block page_actions %}<button class="app-button" id="reload-jobs" type="button">刷新任务</button>{% endblock %}
+{% block content %}<div class="page-shell">
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
-  <div class="automation-tabs" role="tablist" aria-label="工作流页面分区">
-    <button class="automation-tab is-active" id="tab-settings" type="button" role="tab" aria-selected="true" aria-controls="panel-settings" tabindex="0">自动化设置</button>
-    <button class="automation-tab" id="tab-latest-run" type="button" role="tab" aria-selected="false" aria-controls="panel-latest-run" tabindex="-1">最新运行</button>
-    <button class="automation-tab" id="tab-run-log" type="button" role="tab" aria-selected="false" aria-controls="panel-run-log" tabindex="-1">运行日志</button>
-  </div>
-
-  <section class="automation-tab-panel" id="panel-run-log" role="tabpanel" aria-labelledby="tab-run-log" tabindex="0" hidden>
-    <section class="panel">
-      <div class="panel-heading"><div><p class="eyebrow">ACTIVITY</p><h2>运行日志</h2></div></div>
-      <div class="table-wrap"><table class="run-table"><colgroup><col class="run-col-task"><col class="run-col-kind"><col class="run-col-start"><col class="run-col-status"><col class="run-col-summary"></colgroup><thead><tr><th>任务</th><th>类型</th><th>开始</th><th>结果</th><th>摘要</th></tr></thead><tbody id="run-history"><tr><td colspan="5">正在加载…</td></tr></tbody></table></div>
-    </section>
-  </section>
-
-  <section class="automation-tab-panel" id="panel-latest-run" role="tabpanel" aria-labelledby="tab-latest-run" tabindex="0" hidden>
-    <section class="panel">
-      <div class="panel-heading"><div><p class="eyebrow">LATEST</p><h2>最新运行</h2></div></div>
-      <div class="table-wrap"><table class="run-table"><colgroup><col class="run-col-task"><col class="run-col-kind"><col class="run-col-start"><col class="run-col-status"><col class="run-col-summary"></colgroup><thead><tr><th>任务</th><th>类型</th><th>开始</th><th>结果</th><th>摘要</th></tr></thead><tbody id="latest-run"><tr><td colspan="5">正在加载…</td></tr></tbody></table></div>
-    </section>
-  </section>
-
-  <section class="automation-tab-panel" id="panel-settings" role="tabpanel" aria-labelledby="tab-settings" tabindex="0">
+  <div id="panel-settings">
     <section class="status-grid" aria-label="调度器概览">
       <article class="metric"><span>调度器</span><strong id="scheduler-state">读取中</strong></article>
       <article class="metric"><span>更新任务</span><strong id="update-count">—</strong></article>
       <article class="metric"><span>邮件任务</span><strong id="email-count">—</strong></article>
-      <article class="metric"><span>更新进程</span><strong id="update-state">—</strong></article>
+      <article class="metric"><span>当前更新</span><strong id="update-state">—</strong></article>
     </section>
 
     <section class="panel">
-      <div class="panel-heading"><div><p class="eyebrow">SCHEDULES</p><h2>更新 Cron</h2></div><button class="button" type="button" data-new-job="update">新增更新任务</button></div>
+      <div class="panel-heading"><div><h2>定时更新</h2></div><button class="button" type="button" data-new-job="update">新增更新任务</button></div>
       <div id="update-jobs" class="job-list empty-state">正在加载…</div>
     </section>
 
     <section class="panel">
-      <div class="panel-heading"><div><p class="eyebrow">NOTIFICATIONS</p><h2>邮件 Cron</h2></div><button class="button" type="button" data-new-job="email">新增邮件任务</button></div>
+      <div class="panel-heading"><div><h2>邮件通知</h2></div><button class="button" type="button" data-new-job="email">新增邮件任务</button></div>
       <p class="notice">“仅新变化”会从创建任务时的当前状态建立基线；未读新状态不会重复发送。邮件中的“标记为已读”链接只处理邮件发送时仍未读且之后没有再次变化的状态。</p>
       <div id="email-jobs" class="job-list empty-state">正在加载…</div>
     </section>
 
     <section class="panel">
-      <div class="panel-heading"><div><p class="eyebrow">DELIVERY</p><h2>邮件发送通道</h2></div><span id="smtp-password-state" class="badge">读取中</span></div>
+      <div class="panel-heading"><div><h2>邮件发送通道</h2></div><span id="smtp-password-state" class="badge">读取中</span></div>
       <fieldset class="smtp-source-group">
-        <legend>选择自动化邮件使用的发送通道</legend>
+        <legend>选择定时邮件使用的发送通道</legend>
         <label class="smtp-source-card" id="system-smtp-card"><input type="radio" name="smtp_source" value="system"><span><strong>系统发送通道</strong><small>由管理员维护；不会向普通用户显示服务器、账号或发件人配置。</small><span id="system-smtp-status" class="smtp-source-status">读取中</span><time id="system-smtp-tested-at"></time></span></label>
         <label class="smtp-source-card"><input type="radio" name="smtp_source" value="personal"><span><strong>个人 SMTP</strong><small>使用你自己保存的 SMTP 配置与密码。</small></span></label>
       </fieldset>
@@ -67,8 +46,8 @@
         <div class="form-actions"><button class="button" type="submit">保存个人 SMTP</button><button class="button button-quiet" id="replace-password" type="button">替换密码</button><button class="button button-quiet" id="test-smtp" type="button">检查个人配置</button></div>
       </form></div>
     </section>
-  </section>
-</main>
+  </div>
+</div>
 
 <dialog id="job-dialog"><form id="job-form" method="dialog">
   <div class="dialog-heading"><div><p class="eyebrow">JOB EDITOR</p><h2 id="job-dialog-title">任务</h2></div><button class="icon-button" type="button" data-close-dialog="job-dialog" aria-label="关闭">×</button></div>
@@ -82,4 +61,4 @@
 </form></dialog>
 <dialog id="password-dialog"><form id="password-form" method="dialog"><div class="dialog-heading"><h2>替换 SMTP 密码</h2><button class="icon-button" type="button" data-close-dialog="password-dialog" aria-label="关闭">×</button></div><p class="notice">密码保存后不会再次显示，也不会写入数据库或日志。</p><label>新密码<input name="password" type="password" required autocomplete="new-password"></label><label>确认密码<input name="confirm_password" type="password" required autocomplete="new-password"></label><div class="form-actions"><button class="button" type="submit">安全保存</button></div></form></dialog>
 {% endblock %}
-{% block scripts %}<script defer src="/static/automation/automation.js"></script>{% endblock %}
+{% block scripts %}<script defer src="/static/automation/automation.js?v=runs1"></script>{% endblock %}

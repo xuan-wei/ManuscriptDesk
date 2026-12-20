@@ -8,8 +8,11 @@ MAX_FAILURES = 5
 MAX_JOURNAL_NAME_LENGTH = 100
 
 _RESULT_CODES = {"success", "partial", "no_changes", "failed", "running", "cancelled", "finished"}
-_UPDATE_SCOPES = {"all", "journal", "starred", "working"}
+_UPDATE_SCOPES = {"all", "journal", "starred", "working", "failed", "mixed", "selected"}
 _REASON_CODES = {
+    "no_enabled_failed_journals",
+    "no_enabled_selected_journals",
+    "no_enabled_mixed_journals",
     "no_enabled_journal",
     "no_enabled_starred_journals",
     "no_enabled_working_journals",
@@ -35,6 +38,7 @@ _ERROR_CODES = {
 # Fixed, non-sensitive troubleshooting categories. Kept as a separate allowlist so
 # only known-safe diagnostic labels — never raw provider text — reach the browser.
 _DIAGNOSTIC_CODES = {
+    "provider_login_verification",
     "provider_login_rejected",
     "provider_login_response_timeout",
     "provider_login_page_unavailable",
@@ -46,6 +50,8 @@ _DIAGNOSTIC_CODES = {
 }
 
 _COUNT_FIELDS = (
+    "automatic_retries",
+    "recovered_journals",
     "total_manuscripts",
     "attempted_journals",
     "successful_journals",
@@ -156,7 +162,7 @@ def project_automation_summary(
     raw_failures = value.get("failures")
     if not isinstance(raw_failures, list):
         raw_failures = value.get("journal_results")
-    failures: list[dict[str, str]] = []
+    failures: list[dict[str, Any]] = []
     if isinstance(raw_failures, list):
         for entry in raw_failures:
             if len(failures) >= MAX_FAILURES:
@@ -177,7 +183,10 @@ def project_automation_summary(
                 name = candidate_name if candidate_name in owned_names else None
             if not code:
                 code = "tracking_failed"
-            failure: dict[str, str] = {"code": code}
+            failure: dict[str, Any] = {"code": code}
+            retries = _safe_count(entry.get("retry_count"))
+            if retries in (0, 1):
+                failure["retry_count"] = retries
             diagnostic = _safe_diagnostic(entry.get("diagnostic_code"))
             if diagnostic:
                 failure["diagnostic_code"] = diagnostic

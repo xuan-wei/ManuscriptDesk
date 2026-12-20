@@ -4,7 +4,7 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime
 
-from selenium.common.exceptions import TimeoutException
+from selenium.common.exceptions import TimeoutException, WebDriverException
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
@@ -21,6 +21,8 @@ from .tracking_models import (
     BrowserTimeoutError,
     ProviderLoginError,
     ProviderUnavailableError,
+    SafeTrackingError,
+    TrackingDiagnosticCode,
     raise_if_browser_tab_crashed,
     unique_manuscript_snapshots,
 )
@@ -236,51 +238,64 @@ class ScholarOneTracker:
         self.driver = create_chrome_driver(headless=self.headless)
         self.driver.implicitly_wait(5)
 
-    def login_to_journal(self, journal_url: str, username: str, password: str) -> bool:
-        """登录到指定期刊的ScholarOne平台"""
-        try:
-            logger.info("正在打开 ScholarOne 登录页")
-            navigation = SafeProviderNavigation(self.driver, "scholarone")
-            navigation.open(canonicalize_legacy_scholarone_url(journal_url))
+    @staticmethod
+    def _login_result(driver):
+        # Inspect only visible text inside the browser. Never return or log the page contents.
+        outcome = driver.execute_script(r"""
+            const text = (document.body?.innerText || '').replace(/\s+/g, ' ').toLowerCase();
+            if (/account (?:is |has been )?(?:locked|disabled)|too many (?:failed |unsuccessful )?(?:login |sign.in )?attempts|enter (?:the |your )?(?:verification|authentication|security) code|verify (?:your identity|you are human)|complete the captcha|account (?:is )?temporarily locked|access denied|too many requests|账户已锁定|请输入验证码/.test(text)) return 'verification';
+            if (/(?:invalid|incorrect|wrong) (?:user ?(?:id|name)|password|credentials)|(?:password|credentials) (?:is |are |you entered (?:is |are ))?(?:incorrect|invalid|not valid)|(?:user ?(?:id|name)|password) (?:and|or) password (?:is |are )?(?:incorrect|invalid|not valid)|invalid login|login (?:was )?unsuccessful|user id (?:or|and) password (?:you entered )?(?:is |are )?not correct|用户名或密码错误|账号或密码错误/.test(text)) return 'rejected';
+            if (document.querySelector('#accountDropdownId') || [...document.links].some(a=>a.innerText.trim()==='Log Out')) return 'success';
+            if (!document.querySelector('#logInButton') && document.querySelector('#authorDashboardQueue, a[onclick*="LOGIN"]')) return 'success';
+            return null;
+        """)
+        if outcome == "verification":
+            raise ProviderLoginError(TrackingDiagnosticCode.PROVIDER_LOGIN_VERIFICATION)
+        if outcome == "rejected":
+            raise ProviderLoginError(TrackingDiagnosticCode.PROVIDER_LOGIN_REJECTED)
+        return outcome == "success"
 
-            # 查找用户名输入框
-            username_field = WebDriverWait(self.driver, 5).until(EC.presence_of_element_located((By.NAME, "USERID")))
+    def login_to_journal(self, journal_url: str, username: str, password: str) -> bool:
+        navigation = SafeProviderNavigation(self.driver, "scholarone")
+        submitted = False
+        try:
+            navigation.open(canonicalize_legacy_scholarone_url(journal_url))
+            username_field = WebDriverWait(self.driver, SYSTEM_CONFIG["timeout"]).until(
+                EC.presence_of_element_located((By.NAME, "USERID"))
+            )
             navigation.before_credentials()
             username_field.clear()
             username_field.send_keys(username)
-
-            # 查找密码输入框
             password_field = self.driver.find_element(By.NAME, "PASSWORD")
+            navigation.before_credentials()
             password_field.clear()
             password_field.send_keys(password)
-
-            # 点击登录按钮 (使用a标签的id)
             login_button = self.driver.find_element(By.ID, "logInButton")
+            navigation.validate()
+            submitted = True
             login_button.click()
             navigation.validate()
 
-            # 等待登录完成，检查是否成功（检查是否有用户下拉菜单或Log Out链接）
-            WebDriverWait(self.driver, SYSTEM_CONFIG["timeout"]).until(
-                EC.any_of(
-                    EC.presence_of_element_located((By.XPATH, "//a[contains(text(), 'Log Out')]")),
-                    EC.presence_of_element_located((By.ID, "accountDropdownId")),
-                    EC.presence_of_element_located((By.XPATH, "//a[contains(@onclick, 'LOGIN')]")),
-                )
-            )
+            def check_response(driver):
+                navigation.validate()
+                return self._login_result(driver)
+
+            WebDriverWait(self.driver, SYSTEM_CONFIG["timeout"]).until(check_response)
             navigation.validate()
-
-            logger.info("登录成功")
             return True
-
-        except TimeoutException:
-            logger.error("登录超时")
-            return False
-        except UnsafeNavigationError:
+        except SafeTrackingError:
             raise
-        except Exception as exc:
+        except TimeoutException as exc:
             raise_if_browser_tab_crashed(exc)
-            logger.error("登录失败: type=%s", type(exc).__name__)
-            return False
+            if submitted:
+                navigation.validate()
+                raise BrowserTimeoutError(TrackingDiagnosticCode.PROVIDER_LOGIN_RESPONSE_TIMEOUT) from exc
+            raise ProviderUnavailableError(TrackingDiagnosticCode.PROVIDER_LOGIN_PAGE_UNAVAILABLE) from exc
+        except WebDriverException as exc:
+            raise_if_browser_tab_crashed(exc)
+            if not submitted:
+                raise ProviderUnavailableError(TrackingDiagnosticCode.PROVIDER_LOGIN_PAGE_UNAVAILABLE) from exc
+            raise ProviderLoginError() from exc
 
     def navigate_to_author_dashboard(self):
         """导航到作者仪表板"""
@@ -288,9 +303,7 @@ class ScholarOneTracker:
             logger.info("🔍 开始导航到作者仪表板...")
 
             # 首先检查是否已经在作者页面
-            current_url = self.driver.current_url
             page_source = self.driver.page_source
-            logger.info(f"当前URL: {current_url}")
 
             # 如果页面已经包含作者相关的内容，直接返回成功
             author_keywords = [
@@ -343,9 +356,7 @@ class ScholarOneTracker:
 
                 for link in links:
                     try:
-                        href = link.get_attribute("href")
-                        text = link.text.strip()
-                        logger.info(f"尝试href链接: {text} -> {href}")
+                        logger.info("尝试作者工作台链接")
 
                         self.driver.execute_script("arguments[0].click();", link)
                         SafeProviderNavigation(self.driver, "scholarone").validate()
@@ -794,7 +805,7 @@ class ScholarOneTracker:
         if not self.login_to_journal(config["journal_url"], credentials.username, credentials.password):
             raise ProviderLoginError()
         if not self.navigate_to_author_dashboard():
-            raise ProviderUnavailableError()
+            raise ProviderUnavailableError(TrackingDiagnosticCode.PROVIDER_AUTHOR_DASHBOARD_UNAVAILABLE)
 
         snapshots = []
         # Snapshot primary rows before opening the coauthor list. First occurrence

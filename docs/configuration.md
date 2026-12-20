@@ -50,6 +50,14 @@ WEB_CONCURRENCY=1
 
 当前调度器和自动化队列 Worker 嵌入 Web 进程。Schema fencing 能提高任务领取正确性，但并不意味着系统支持多 Web Worker 或多个生产调度器。
 
+`MANUSCRIPT_DESK_MAX_BROWSER_WORKERS` 单独控制整个服务可同时查询的期刊数，所有账号共享，默认 `2`，范围 `1`–`10`。要调整上限，在部署目录的私有 `production.env` 中设置，例如：
+
+```text
+MANUSCRIPT_DESK_MAX_BROWSER_WORKERS=4
+```
+
+等活动任务结束后，在部署目录运行 `docker compose up -d --no-deps manuscript-desk`，再到「期刊更新」核对并行上限。提高上限前请检查 CPU、内存、`/dev/shm`、`/tmp` 可用空间和投稿平台限制。不要通过增加 `WEB_CONCURRENCY` 提高查询并发。
+
 ## Chromium 配置
 
 标准 Docker 镜像已经包含 Chromium 和 ChromeDriver。部署环境可显式设置：

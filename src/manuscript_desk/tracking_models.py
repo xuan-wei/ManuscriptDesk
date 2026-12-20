@@ -22,6 +22,7 @@ class TrackingErrorCode(str, Enum):
 # a stable failure shape so operators can tell availability, authentication, and
 # provider-layout regressions apart.
 class TrackingDiagnosticCode(str, Enum):
+    PROVIDER_LOGIN_VERIFICATION = "provider_login_verification"
     PROVIDER_LOGIN_REJECTED = "provider_login_rejected"
     PROVIDER_LOGIN_RESPONSE_TIMEOUT = "provider_login_response_timeout"
     PROVIDER_LOGIN_PAGE_UNAVAILABLE = "provider_login_page_unavailable"
@@ -157,6 +158,7 @@ class JournalTrackResult:
     error_message: str = ""
     diagnostic_code: str = ""
     elapsed_seconds: float = 0.0
+    retry_count: int = 0
 
     @property
     def manuscripts_found(self) -> int:
@@ -174,4 +176,5 @@ class JournalTrackResult:
             "error_message": self.error_message,
             "diagnostic_code": self.diagnostic_code,
             "elapsed_seconds": self.elapsed_seconds,
+            "retry_count": self.retry_count,
         }

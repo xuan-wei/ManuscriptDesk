@@ -35,7 +35,7 @@ USER_CONFIG = {"username": "", "password": ""}
 # 系统配置
 SYSTEM_CONFIG = {
     "headless": False,
-    "timeout": 15,
+    "timeout": 30,
     "retry_count": 3,
     "wait_time": 2,
 }

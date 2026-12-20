@@ -192,7 +192,7 @@
         let _reloadRequestId = null;
         let _watchedRequestId = null;
         let _statusRequestId = null;
-        let _initiatingUpdateButton = null;
+        let _submission = 0;
         const _reloadedRequestKey = 'manuscriptDesk.update.reloadedRequestId';
         const _dismissedRequestPrefix = 'manuscriptDesk.update.dismissed.';
         const _btnOriginalHTML = '↻ 全部更新';
@@ -259,23 +259,9 @@
             document.getElementById('updateStatusBar').style.display = 'none';
         }
 
-        function setUpdateBtn(running, elapsed) {
+        function setUpdateBtn(running) {
             const btn = document.getElementById('updateBtn');
-            if (btn) {
-                if (running) {
-                    btn.innerHTML = `↻ 更新中... ${elapsed || ''}`;
-                    btn.disabled = true;
-                } else {
-                    btn.innerHTML = _btnOriginalHTML;
-                    btn.disabled = false;
-                }
-            }
-            document.querySelectorAll('.journal-update-btn').forEach(button => {
-                button.disabled = running;
-                if (running) button.setAttribute('aria-busy', 'true');
-                else button.removeAttribute('aria-busy');
-            });
-            if (!running) _initiatingUpdateButton = null;
+            if (btn) btn.textContent = running ? '↻ 补齐全部期刊' : _btnOriginalHTML;
         }
 
         function formatElapsed(seconds) {
@@ -334,9 +320,9 @@
                     running: '正在抓取期刊数据'
                 };
                 if (!isStatusDismissed(requestId)) {
-                    showStatusBar('running', `${labels[s.phase] || s.message || '正在处理更新'}… ${elapsed}`, null, requestId);
+                    showStatusBar('running', `${s.message || labels[s.phase] || '正在处理更新'}… ${elapsed}`, null, requestId);
                 }
-                setUpdateBtn(true, elapsed);
+                setUpdateBtn(true);
                 return true;
             }
             setUpdateBtn(false);
@@ -409,7 +395,8 @@
 
         // 手动更新入口
         async function manualUpdate(journalConfigId = null, triggerButton = null) {
-            _initiatingUpdateButton = triggerButton;
+            const submission = ++_submission;
+            cancelPendingReload();
             setUpdateBtn(true);
             stopPolling();
             try {
@@ -422,10 +409,13 @@
                 const startResp = await fetch('/api/update', options);
                 let startResult = {};
                 try { startResult = await startResp.json(); } catch (_) {}
+                if (submission !== _submission) return;
                 if (!startResp.ok) {
                     showStatusBar('failure', startResult.message || startResult.detail || '无法启动更新，请稍后重试。', null, startResult.request_id);
                     if (startResult.active && startResult.request_id != null) {
                         watchActiveRequest(startResult.request_id);
+                        startPolling();
+                    } else if (_watchedRequestId !== null) {
                         startPolling();
                     } else {
                         setUpdateBtn(false);
@@ -433,9 +423,14 @@
                     return;
                 }
                 watchActiveRequest(startResult.request_id);
-                if (renderUpdateStatus(startResult)) startPolling();
+                if (renderUpdateStatus(startResult)) {
+                    if (!isStatusDismissed(startResult.request_id)) showStatusBar('running', `新增 ${startResult.added} 刊，本轮已包含 ${startResult.reused} 刊。`, null, startResult.request_id);
+                    startPolling();
+                }
             } catch (_) {
-                setUpdateBtn(false);
+                if (submission !== _submission) return;
+                if (_watchedRequestId !== null) startPolling();
+                else setUpdateBtn(false);
                 showStatusBar('failure', '无法启动更新，请稍后重试。', null, null);
             }
         }

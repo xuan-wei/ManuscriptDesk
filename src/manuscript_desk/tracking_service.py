@@ -97,7 +97,7 @@ def _configured_max_workers(value: int | None) -> int:
             value = 2
     if isinstance(value, bool):
         value = 2
-    return max(1, min(int(value), 8))
+    return max(1, min(int(value), 10))
 
 
 class TrackingService:
@@ -142,6 +142,7 @@ class TrackingService:
                     bool(manuscripts),
                     manuscripts,
                     error_code="" if manuscripts else TrackingErrorCode.EMPTY_RESULT_ANOMALY.value,
+                    retry_count=attempt,
                     elapsed_seconds=time.monotonic() - started,
                 ).to_dict()
             except Exception as exc:
@@ -155,7 +156,7 @@ class TrackingService:
                         error_code,
                     )
                     continue
-                return self._failed_result(context, safe, provider, exc, started)
+                return self._failed_result(context, safe, provider, exc, started, attempt)
             finally:
                 if tracker:
                     try:
@@ -165,7 +166,9 @@ class TrackingService:
         raise AssertionError("unreachable")
 
     @staticmethod
-    def _failed_result(context: TenantRunContext, safe: Mapping, provider: str, exc: Exception, started: float) -> dict:
+    def _failed_result(
+        context: TenantRunContext, safe: Mapping, provider: str, exc: Exception, started: float, retry_count: int = 0
+    ) -> dict:
         error_code = _tracking_error_code(exc)
         logger.error(
             "tenant %s journal %s tracking failed: type=%s code=%s",
@@ -181,6 +184,7 @@ class TrackingService:
             False,
             error_code=error_code,
             diagnostic_code=_tracking_diagnostic_code(exc),
+            retry_count=retry_count,
             elapsed_seconds=time.monotonic() - started,
         ).to_dict()
 
@@ -253,6 +257,7 @@ class TrackingService:
                         False,
                         error_code=TrackingErrorCode.PERSISTENCE_CONFLICT.value,
                         elapsed_seconds=result.get("elapsed_seconds", 0.0),
+                        retry_count=result.get("retry_count", 0),
                     ).to_dict()
                     try:
                         self._persist(context, config, result)
@@ -285,4 +290,6 @@ class TrackingService:
             "failed_journals": failed,
             "results": {r["journal_name"]: r.get("manuscripts", []) for r in results},
             "journal_results": results,
+            "automatic_retries": sum(r.get("retry_count", 0) for r in results),
+            "recovered_journals": sum(1 for r in results if r.get("retry_count") and r.get("success")),
         }

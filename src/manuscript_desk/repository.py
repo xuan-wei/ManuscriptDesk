@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from . import update_queue
 from .automation_summaries import project_automation_summary
 from .schema import assert_schema, connect
 from .security import normalize_email, normalize_username, token_hash
@@ -412,6 +413,8 @@ class Repository:
         owner_user_id: int,
         journal_config_id: int,
         result: dict[str, Any],
+        *,
+        connection=None,
     ) -> int:
         require_owner(owner_user_id)
         outcome = str(result.get("outcome") or ("complete" if result.get("success") else "failed"))
@@ -424,7 +427,7 @@ class Repository:
             manuscripts = []
         manuscripts = unique_manuscript_snapshots(manuscripts)
 
-        with self.connection(immediate=True) as conn:
+        with nullcontext(connection) if connection is not None else self.connection(immediate=True) as conn:
             config = conn.execute(
                 "SELECT journal_name,provider FROM journal_configs WHERE id=? AND owner_user_id=?",
                 (journal_config_id, owner_user_id),
@@ -1482,6 +1485,12 @@ class Repository:
     def delete_automation_job(self, owner_user_id: int, job_id: int) -> bool:
         require_owner(owner_user_id)
         with self.connection(immediate=True) as conn:
+            if conn.execute(
+                """SELECT 1 FROM automation_run_requests WHERE owner_user_id=? AND job_id=?
+                AND status IN ('queued','claimed','running')""",
+                (owner_user_id, job_id),
+            ).fetchone():
+                raise ValueError("active job")
             result = conn.execute("DELETE FROM automation_jobs WHERE id=? AND owner_user_id=?", (job_id, owner_user_id))
             conn.commit()
             return result.rowcount == 1
@@ -1664,12 +1673,12 @@ class Repository:
             if "journal_config_ids" in data:
                 raise ValueError("all-journal update cannot specify journal IDs")
             return {"update_scope": "all"}
-        if scope not in {"journal", "starred", "working"}:
+        if scope not in ("journal", "starred", "working", "failed", "selected"):
             raise ValueError("invalid update scope")
         raw_ids = data.get("journal_config_ids")
-        if not isinstance(raw_ids, list):
+        if not isinstance(raw_ids, list) or len(raw_ids) > 10000:
             raise ValueError(f"{scope} update requires journal IDs")
-        if any(isinstance(value, bool) or not isinstance(value, int) or value <= 0 for value in raw_ids):
+        if any(isinstance(value, bool) or not isinstance(value, int) or not 0 < value < 2**63 for value in raw_ids):
             raise ValueError("journal config IDs must be positive integers")
         ids = sorted(set(raw_ids))
         if not ids:
@@ -1694,25 +1703,12 @@ class Repository:
         return payload
 
     @staticmethod
-    def _update_coverage(requested: dict[str, Any], active: dict[str, Any]) -> str:
-        requested_scope = requested.get("update_scope", "all")
-        active_scope = active.get("update_scope", "all")
-        if requested_scope == active_scope == "all":
-            return "same"
-        if requested_scope in {"journal", "starred", "working"} and active_scope == "all":
-            return "superset"
-        if requested_scope == "journal" and active_scope in {"journal", "starred", "working"}:
-            requested_ids = set(requested.get("journal_config_ids") or [])
-            active_ids = set(active.get("journal_config_ids") or [])
-            if requested_ids and requested_ids <= active_ids:
-                return "same" if requested_scope == active_scope and requested_ids == active_ids else "superset"
-        if (
-            requested_scope == active_scope
-            and requested_scope in {"starred", "working"}
-            and requested.get("journal_config_ids") == active.get("journal_config_ids")
-        ):
-            return "same"
-        return "different"
+    def _save_queue(conn, owner, request_id, payload):
+        conn.execute(
+            """UPDATE automation_run_requests SET payload_json=?,updated_at=CURRENT_TIMESTAMP
+                       WHERE id=? AND owner_user_id=? AND kind='update'""",
+            (json.dumps(payload, separators=(",", ":")), request_id, owner),
+        )
 
     def enqueue_run(
         self,
@@ -1731,91 +1727,85 @@ class Repository:
         if requested_by_user_id is not None and requested_by_user_id != owner_user_id:
             raise PermissionError("manual runs may only be requested for the current tenant")
         normalized_payload = self._normalize_run_payload(owner_user_id, kind, payload)
-        payload_json = json.dumps(normalized_payload, separators=(",", ":"), sort_keys=True)
         with self.connection(immediate=True) as conn:
-            if job_id is not None:
-                job = conn.execute(
-                    "SELECT kind FROM automation_jobs WHERE id=? AND owner_user_id=?",
-                    (job_id, owner_user_id),
-                ).fetchone()
-                if not job:
-                    raise LookupError("automation job not found")
-                if job["kind"] != kind:
-                    raise ValueError("automation job kind does not match request")
-            elif kind == "email":
-                raise ValueError("email run requires a job")
+            return self._insert_request(
+                conn, owner_user_id, kind, scheduled_for, source, job_id, requested_by_user_id, normalized_payload
+            )
 
-            if kind == "update":
-                active = conn.execute(
-                    """SELECT * FROM automation_run_requests
+    def _insert_request(
+        self, conn, owner_user_id, kind, scheduled_for, source, job_id, requested_by_user_id, normalized_payload
+    ):
+        if job_id is not None:
+            job = conn.execute(
+                "SELECT kind FROM automation_jobs WHERE id=? AND owner_user_id=?",
+                (job_id, owner_user_id),
+            ).fetchone()
+            if not job:
+                raise LookupError("automation job not found")
+            if job["kind"] != kind:
+                raise ValueError("automation job kind does not match request")
+        elif kind == "email":
+            raise ValueError("email run requires a job")
+
+        if kind == "update":
+            active = conn.execute(
+                """SELECT * FROM automation_run_requests
                        WHERE owner_user_id=? AND kind='update'
                          AND status IN ('queued','claimed','running')
                        ORDER BY scheduled_for,id LIMIT 1""",
-                    (owner_user_id,),
-                ).fetchone()
-            else:
-                active = conn.execute(
-                    """SELECT * FROM automation_run_requests
+                (owner_user_id,),
+            ).fetchone()
+        else:
+            active = conn.execute(
+                """SELECT * FROM automation_run_requests
                        WHERE owner_user_id=? AND job_id=? AND kind='email'
                          AND status IN ('queued','claimed','running')
                        ORDER BY scheduled_for,id LIMIT 1""",
-                    (owner_user_id, job_id),
-                ).fetchone()
+                (owner_user_id, job_id),
+            ).fetchone()
+        payload = self._decode_run_payload(active["payload_json"], kind) if active else dict(normalized_payload)
+        added = reused = 0
+        coverage = "same" if active else "new"
+        if kind == "update":
+            ids = update_queue.target_ids(conn, owner_user_id, normalized_payload)
             if active:
-                active_item = dict(active)
-                active_payload = self._decode_run_payload(active_item.get("payload_json"), kind)
-                active_item["payload"] = active_payload
-                return {
-                    "created": False,
-                    "coverage": self._update_coverage(normalized_payload, active_payload)
-                    if kind == "update"
-                    else "same",
-                    "request": active_item,
-                }
+                update_queue.ensure_queue(conn, owner_user_id, payload)
+            scope = normalized_payload["update_scope"]
+            added = update_queue.extend(payload, scope, ids)
+            reused = len(ids) - added
+            if active:
+                if added:
+                    coverage = "extended"
+                elif scope != payload["update_scope"] or len(ids) != len(payload["queue"]):
+                    coverage = "superset"
+                self._save_queue(conn, owner_user_id, active["id"], payload)
 
-            try:
-                request_id = conn.execute(
-                    """INSERT INTO automation_run_requests
+        # BEGIN IMMEDIATE serializes this decision with both append and finalization.
+        if active:
+            request_id = active["id"]
+        else:
+            request_id = conn.execute(
+                """INSERT INTO automation_run_requests
                        (owner_user_id,job_id,kind,source,scheduled_for,status,requested_by_user_id,payload_json)
                        VALUES(?,?,?,?,?,'queued',?,?)""",
-                    (owner_user_id, job_id, kind, source, scheduled_for, requested_by_user_id, payload_json),
-                ).lastrowid
-            except sqlite3.IntegrityError:
-                if kind == "update":
-                    active = conn.execute(
-                        """SELECT * FROM automation_run_requests
-                           WHERE owner_user_id=? AND kind='update'
-                             AND status IN ('queued','claimed','running')
-                           ORDER BY scheduled_for,id LIMIT 1""",
-                        (owner_user_id,),
-                    ).fetchone()
-                else:
-                    active = conn.execute(
-                        """SELECT * FROM automation_run_requests
-                           WHERE owner_user_id=? AND job_id=? AND kind='email'
-                             AND status IN ('queued','claimed','running')
-                           ORDER BY scheduled_for,id LIMIT 1""",
-                        (owner_user_id, job_id),
-                    ).fetchone()
-                if active:
-                    active_item = dict(active)
-                    active_payload = self._decode_run_payload(active_item.get("payload_json"), kind)
-                    active_item["payload"] = active_payload
-                    return {
-                        "created": False,
-                        "coverage": self._update_coverage(normalized_payload, active_payload)
-                        if kind == "update"
-                        else "same",
-                        "request": active_item,
-                    }
-                raise
-            request = conn.execute(
-                "SELECT * FROM automation_run_requests WHERE id=? AND owner_user_id=?",
+                (
+                    owner_user_id,
+                    job_id,
+                    kind,
+                    source,
+                    scheduled_for,
+                    requested_by_user_id,
+                    json.dumps(payload, separators=(",", ":")),
+                ),
+            ).lastrowid
+        request = dict(
+            conn.execute(
+                "SELECT id,owner_user_id,kind,job_id,source,status,scheduled_for FROM automation_run_requests WHERE id=? AND owner_user_id=?",
                 (request_id, owner_user_id),
             ).fetchone()
-            request_item = dict(request)
-            request_item["payload"] = normalized_payload
-            return {"created": True, "coverage": "new", "request": request_item}
+        )
+        request["payload"] = {k: v for k, v in payload.items() if k != "queue"}
+        return {"created": not active, "coverage": coverage, "added": added, "reused": reused, "request": request}
 
     def _project_run_summary(
         self,
@@ -1853,19 +1843,113 @@ class Repository:
             historical=historical,
         )
 
-    def list_automation_runs(self, owner_user_id: int, limit: int = 50) -> list[dict[str, Any]]:
+    @staticmethod
+    def _retry_targets(conn, owner, row, raw):
+        """Resolve the failed subset from trusted run data, never from client IDs or names alone."""
+        if (
+            row["kind"] != "update"
+            or row["status"] not in {"partial", "failed"}
+            or not row["finished_at"]
+            or not isinstance(raw, dict)
+        ):
+            return []
+        failed = raw.get("failed_journals")
+        if type(failed) is not int or failed <= 0:
+            return []
+        ids = raw.get("failed_config_ids")
+        if ids is None:
+            # Legacy summaries retained at most five names. Only accept a complete,
+            # unambiguous match against this tenant's query log in the same time window.
+            logs = conn.execute(
+                """SELECT journal_config_id,journal,success FROM query_logs
+                   WHERE owner_user_id=? AND query_time BETWEEN ? AND ?""",
+                (owner, row["started_at"], row["finished_at"]),
+            ).fetchall()
+            entries = raw.get("failures")
+            if not isinstance(entries, list) or len(entries) != failed or len(logs) != raw.get("attempted_journals"):
+                return []
+            failed_logs = [log for log in logs if not log["success"]]
+            names = {
+                f.get("journal_name") for f in entries if isinstance(f, dict) and isinstance(f.get("journal_name"), str)
+            }
+            if len(names) != failed or names != {log["journal"] for log in failed_logs}:
+                return []
+            if len({log["journal_config_id"] for log in logs}) != len(logs):
+                return []
+            ids = [log["journal_config_id"] for log in failed_logs]
+        if (
+            not isinstance(ids, list)
+            or len(ids) != failed
+            or any(type(i) is not int or not 0 < i < 2**63 for i in ids)
+            or len(set(ids)) != failed
+        ):
+            return []
+        # Do not let a stale button recheck journals which have since recovered.
+        candidates = conn.execute(
+            """SELECT j.id,j.journal_name FROM journal_configs j
+               WHERE j.owner_user_id=? AND j.enabled=1 AND NOT EXISTS (
+                 SELECT 1 FROM query_logs l WHERE l.owner_user_id=j.owner_user_id AND l.journal_config_id=j.id
+                 AND l.success=1 AND l.query_time>?) ORDER BY j.id""",
+            (owner, row["finished_at"]),
+        )
+        ids_set = set(ids)
+        return [r for r in candidates if r["id"] in ids_set]
+
+    def retry_failed_update(self, owner_user_id: int, run_id: int, expected_ids: list[int]) -> dict:
+        require_owner(owner_user_id)
+        if not 0 < run_id < 2**63:
+            raise LookupError("run not found")
+        with self.connection(immediate=True) as conn:
+            row = conn.execute(
+                """SELECT r.status,r.started_at,r.finished_at,r.summary_json,q.kind
+                  FROM automation_job_runs r JOIN automation_run_requests q
+                  ON q.id=r.request_id AND q.owner_user_id=r.owner_user_id
+                  WHERE r.owner_user_id=? AND r.id=?""",
+                (owner_user_id, run_id),
+            ).fetchone()
+            if not row:
+                raise LookupError("run not found")
+            try:
+                raw = json.loads(row["summary_json"])
+            except (TypeError, ValueError):
+                raw = None
+            ids = [r["id"] for r in self._retry_targets(conn, owner_user_id, row, raw)]
+            if (
+                not ids
+                or not isinstance(expected_ids, list)
+                or any(type(i) is not int for i in expected_ids)
+                or expected_ids != ids
+            ):
+                raise ValueError("retry selection changed")
+            return self._insert_request(
+                conn,
+                owner_user_id,
+                "update",
+                datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+                "retry",
+                None,
+                owner_user_id,
+                {"update_scope": "failed", "journal_config_ids": ids},
+            )
+
+    def list_automation_runs(
+        self, owner_user_id: int, limit: int = 50, *, latest: bool = False
+    ) -> list[dict[str, Any]]:
         require_owner(owner_user_id)
         safe_limit = max(1, min(int(limit), 100))
         with self.connection() as conn:
             rows = conn.execute(
-                """SELECT r.id AS run_id,r.request_id,q.source,
-                          COALESCE(j.kind,q.kind) AS kind,r.status,r.started_at,r.finished_at,
+                """WITH ranked AS (SELECT r.id AS run_id,r.request_id,q.source,
+                          ROW_NUMBER() OVER (PARTITION BY COALESCE(q.kind,j.kind) ORDER BY r.id DESC) AS position,
+                          COALESCE(q.kind,j.kind) AS kind,r.status,r.started_at,r.finished_at,
                           r.summary_json,j.name AS job_name
                    FROM automation_job_runs r
                    LEFT JOIN automation_jobs j ON j.id=r.job_id AND j.owner_user_id=r.owner_user_id
                    LEFT JOIN automation_run_requests q ON q.id=r.request_id AND q.owner_user_id=r.owner_user_id
-                   WHERE r.owner_user_id=? ORDER BY r.id DESC LIMIT ?""",
-                (owner_user_id, safe_limit),
+                   WHERE r.owner_user_id=?)
+                   SELECT * FROM ranked WHERE ?=0 OR (position=1 AND kind IN ('update','email'))
+                   ORDER BY run_id DESC LIMIT ?""",
+                (owner_user_id, int(latest), safe_limit),
             ).fetchall()
             results = []
             for row in rows:
@@ -1873,10 +1957,15 @@ class Repository:
                     raw = json.loads(row["summary_json"] or "{}")
                 except (TypeError, json.JSONDecodeError):
                     raw = None
+                targets = self._retry_targets(conn, owner_user_id, row, raw)
                 results.append(
                     {
+                        "run_id": row["run_id"],
+                        "retry_targets": [
+                            {"config_id": target["id"], "name": target["journal_name"]} for target in targets
+                        ],
                         "source": row["source"],
-                        "job_name": row["job_name"] or "手动",
+                        "job_name": row["job_name"] or ("重试失败期刊" if row["source"] == "retry" else "手动"),
                         "kind": row["kind"],
                         "started_at": row["started_at"],
                         "finished_at": row["finished_at"],
@@ -1910,6 +1999,9 @@ class Repository:
                 return None
             item = dict(row)
             item["payload"] = self._decode_run_payload(item.pop("payload_json", "{}"), item["kind"])
+            for key in ("claim_token", "claimed_by", "heartbeat_at", "lease_expires_at", "claim_generation"):
+                item.pop(key, None)
+            item["queue"] = item["payload"].pop("queue", [])
             raw_summary = item.pop("summary_json") or "{}"
             try:
                 decoded_summary = json.loads(raw_summary)
@@ -1950,12 +2042,14 @@ class Repository:
             ).fetchall()
         return {row["job_id"]: request for row in rows if (request := self.get_run_request(owner_user_id, row["id"]))}
 
-    def fail_run_request(self, owner_user_id: int, request_id: int, summary: dict | None = None) -> bool:
+    def fail_run_request(
+        self, owner_user_id: int, request_id: int, summary: dict | None = None, *, claim_token=None
+    ) -> bool:
         require_owner(owner_user_id)
         with self.connection(immediate=True) as conn:
             request = conn.execute(
-                "SELECT job_id,kind FROM automation_run_requests WHERE id=? AND owner_user_id=?",
-                (request_id, owner_user_id),
+                "SELECT job_id,kind FROM automation_run_requests WHERE id=? AND owner_user_id=? AND (? IS NULL OR claim_token=?)",
+                (request_id, owner_user_id, claim_token, claim_token),
             ).fetchone()
             if not request:
                 return False
@@ -1997,7 +2091,15 @@ class Repository:
             )
             return True
 
-    def claim_next_run(self, owner_user_id: int, worker_id: str, lease_seconds: int = 300, now: datetime | None = None):
+    def claim_next_run(
+        self,
+        owner_user_id: int,
+        worker_id: str,
+        lease_seconds: int = 300,
+        now: datetime | None = None,
+        *,
+        request_id=None,
+    ):
         require_owner(owner_user_id)
         if not worker_id or lease_seconds <= 0:
             raise ValueError("worker and positive lease required")
@@ -2006,10 +2108,10 @@ class Repository:
         lease = (now + timedelta(seconds=lease_seconds)).isoformat()
         with self.connection(immediate=True) as conn:
             row = conn.execute(
-                """SELECT * FROM automation_run_requests WHERE owner_user_id=? AND scheduled_for<=?
+                """SELECT * FROM automation_run_requests WHERE owner_user_id=? AND scheduled_for<=? AND (? IS NULL OR id=?)
                 AND (status='queued' OR (status IN ('claimed','running') AND lease_expires_at<=?))
                 ORDER BY scheduled_for,id LIMIT 1""",
-                (owner_user_id, now_text, now_text),
+                (owner_user_id, now_text, request_id, request_id, now_text),
             ).fetchone()
             if not row:
                 conn.rollback()
@@ -2093,12 +2195,101 @@ class Repository:
                    WHERE id=? AND owner_user_id=?""",
                 (request_id, owner_user_id),
             )
+            if request["kind"] == "update":
+                payload = self._decode_run_payload(request["payload_json"], "update")
+                for row in update_queue.ensure_queue(conn, owner_user_id, payload):
+                    if row["state"] == "running":
+                        row["state"] = "queued"
+                        row.pop("started_at", None)
+                self._save_queue(conn, owner_user_id, request_id, payload)
+                # A restarted dispatcher resumes the original log and completed checkpoints.
+                prior = conn.execute(
+                    """SELECT id FROM automation_job_runs WHERE owner_user_id=? AND request_id=?
+                    AND status='running' AND finished_at IS NULL ORDER BY id DESC LIMIT 1""",
+                    (owner_user_id, request_id),
+                ).fetchone()
+                if prior:
+                    return prior[0]
             run_id = conn.execute(
                 "INSERT INTO automation_job_runs(owner_user_id,job_id,request_id,status) VALUES(?,?,?,'running')",
                 (owner_user_id, request["job_id"], request_id),
             ).lastrowid
             conn.commit()
             return run_id
+
+    def _claimed_queue(self, conn, owner, request_id, token):
+        row = conn.execute(
+            """SELECT payload_json FROM automation_run_requests WHERE owner_user_id=? AND id=?
+            AND kind='update' AND status='running' AND claim_token=? AND lease_expires_at>?""",
+            (require_owner(owner), request_id, token, datetime.now(timezone.utc).isoformat()),
+        ).fetchone()
+        if not row:
+            raise LookupError("update lease lost")
+        return self._decode_run_payload(row[0], "update")
+
+    def dispatch_journal(self, owner, request_id, token, run_id, *, reserve=True):
+        """Reserve one journal or seal an exhausted queue under the same lock as enqueue."""
+        with self.connection(immediate=True) as conn:
+            payload = self._claimed_queue(conn, owner, request_id, token)
+            queue = payload["queue"]
+            changed = False
+            for row in queue:
+                if row["state"] != "queued":
+                    continue
+                if not reserve:
+                    return "waiting", None
+                config = conn.execute(
+                    "SELECT * FROM journal_configs WHERE owner_user_id=? AND id=? AND enabled=1",
+                    (owner, row["journal_config_id"]),
+                ).fetchone()
+                if not config:
+                    row["state"] = "skipped"
+                    changed = True
+                    continue
+                row.update(state="running", started_at=datetime.now(timezone.utc).isoformat())
+                self._save_queue(conn, owner, request_id, payload)
+                return "dispatch", dict(config)
+            if changed:
+                self._save_queue(conn, owner, request_id, payload)
+            if any(r["state"] == "running" for r in queue):
+                return "waiting", None
+            summary = update_queue.summarize(queue, payload["update_scope"])
+            if not self.finish_run(owner, run_id, summary["result"], summary, claim_token=token, connection=conn):
+                raise LookupError("update lease lost")
+            return "finished", None
+
+    def checkpoint_journal(self, owner, request_id, token, config_id, result):
+        # Commit the journal, query log and checkpoint together. A stale browser
+        # may still return after takeover; it must not write any of the three.
+        with self.connection(immediate=True) as conn:
+            payload = self._claimed_queue(conn, owner, request_id, token)
+            row = next((r for r in payload["queue"] if r["journal_config_id"] == config_id), None)
+            if not row or row["state"] != "running":
+                raise LookupError("journal not running")
+            config = conn.execute(
+                "SELECT enabled FROM journal_configs WHERE id=? AND owner_user_id=?", (config_id, owner)
+            ).fetchone()
+            if not config or not config["enabled"]:
+                row["state"] = "skipped"
+            else:
+                conn.execute("SAVEPOINT journal_result")
+                try:
+                    found = self.persist_journal_result(owner, config_id, result, connection=conn)
+                except (sqlite3.IntegrityError, sqlite3.DataError, sqlite3.ProgrammingError, ValueError, OverflowError):
+                    conn.execute("ROLLBACK TO journal_result")
+                    result = {
+                        "success": False,
+                        "error_code": "persistence_conflict",
+                        "retry_count": result.get("retry_count", 0),
+                    }
+                    try:
+                        found = self.persist_journal_result(owner, config_id, result, connection=conn)
+                    except (sqlite3.IntegrityError, LookupError):
+                        conn.execute("ROLLBACK TO journal_result")
+                        found = 0
+                conn.execute("RELEASE journal_result")
+                update_queue.complete(row, result, found)
+            self._save_queue(conn, owner, request_id, payload)
 
     def finish_run(
         self,
@@ -2107,9 +2298,11 @@ class Repository:
         status: str,
         summary: dict | None = None,
         claim_token: str | None = None,
+        *,
+        connection=None,
     ) -> bool:
         require_owner(owner_user_id)
-        with self.connection(immediate=True) as conn:
+        with nullcontext(connection) if connection is not None else self.connection(immediate=True) as conn:
             run = conn.execute(
                 """SELECT r.request_id,q.kind
                    FROM automation_job_runs r
@@ -2127,6 +2320,27 @@ class Repository:
                 kind=run["kind"],
                 conn=conn,
             )
+            if (
+                run["kind"] == "update"
+                and status in {"partial", "failed"}
+                and summary
+                and isinstance(summary.get("journal_results"), list)
+            ):
+                # Stored only; the public summary is always re-projected through its allowlist.
+                # Preserve all failure IDs even when the human-readable list is capped.
+                owned = {
+                    r[0] for r in conn.execute("SELECT id FROM journal_configs WHERE owner_user_id=?", (owner_user_id,))
+                }
+                compact_summary["failed_config_ids"] = sorted(
+                    {
+                        entry["journal_config_id"]
+                        for entry in summary["journal_results"]
+                        if isinstance(entry, dict)
+                        and entry.get("success") is False
+                        and type(entry.get("journal_config_id")) is int
+                        and entry["journal_config_id"] in owned
+                    }
+                )
             conn.execute(
                 "UPDATE automation_job_runs SET status=?,summary_json=?,finished_at=CURRENT_TIMESTAMP WHERE id=? AND owner_user_id=?",
                 (
@@ -2144,7 +2358,6 @@ class Repository:
                    WHERE id=? AND owner_user_id=?""",
                 (request_status, run["request_id"], owner_user_id),
             )
-            conn.commit()
             return True
 
     def unread_status_ids(self, owner_user_id: int, items: list[dict] | None = None) -> set[str]:

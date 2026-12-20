@@ -1,0 +1,31 @@
+{% extends 'base.html' %}
+{% set title = '最新运行' if latest else '运行日志' %}
+{% block title %}{{ title }} · Manuscript Desk{% endblock %}
+{% block head %}<link rel="stylesheet" href="/static/ui/runs.css">{% endblock %}
+{% block page_title %}{{ title }}{% endblock %}
+{% block page_description %}<p>{{ '分别查看最近一次期刊更新和邮件通知。' if latest else '查看最近 50 次运行，按任务类型或结果筛选。' }}时间按 {{ current_user.timezone or 'Asia/Shanghai' }} 显示。</p>{% endblock %}
+{% block page_actions %}
+<a class="app-button app-button-secondary" href="{{ '/runs' if latest else '/runs/latest' }}">{{ '查看运行日志' if latest else '查看最新运行' }}</a>
+<button class="app-button" id="reload-runs" type="button">{{ icon('refresh') }} 刷新</button>
+{% endblock %}
+{% block content %}
+<section class="app-surface" id="run-panel" data-view="{{ 'latest' if latest else 'history' }}" data-zone="{{ current_user.timezone or 'Asia/Shanghai' }}" aria-label="{{ title }}">
+  {% if not latest %}
+  <div class="run-controls">
+    <select id="kind" aria-label="任务类型"><option value="">全部类型</option><option value="update">期刊更新</option><option value="email">邮件通知</option></select>
+    <select id="result" aria-label="运行结果"><option value="">全部结果</option><option value="success">成功</option><option value="partial">部分成功</option><option value="failed">失败</option><option value="no_changes">无新变化</option><option value="running">运行中</option></select>
+  </div>
+  {% endif %}
+  <span id="run-count"></span>
+  <p id="run-notice" role="status" hidden></p>
+  <p id="queue" role="status" hidden>已有期刊更新排队或运行中，完成后将自动刷新。</p>
+  <div class="run-wrap">
+    <table class="run-table">
+      <thead><tr><th>任务</th><th>类型</th><th>开始时间</th><th>结果</th><th>运行详情</th></tr></thead>
+      <tbody id="run-list"><tr><td colspan="5">正在读取运行记录…</td></tr></tbody>
+    </table>
+  </div>
+  <footer>只重试失败期刊。已停用、已恢复或无法确认的期刊会跳过。<a href="/updates">按期刊更新 →</a></footer>
+</section>
+{% endblock %}
+{% block scripts %}<script defer src="/static/ui/runs.js"></script>{% endblock %}

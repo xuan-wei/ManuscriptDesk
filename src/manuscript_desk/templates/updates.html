@@ -3,37 +3,45 @@
 {% block title %}期刊更新 · Manuscript Desk{% endblock %}
 {% block head %}<link rel="stylesheet" href="/static/ui/updates.css">{% endblock %}
 {% block page_title %}期刊更新{% endblock %}
-{% block page_description %}<p>按期刊查询。选择进行中或标星稿件时，同一期刊只查一次，也会同步该刊返回的其他稿件。</p>{% endblock %}
+{% block page_description %}<p>更新时可继续加刊。同一轮内每刊只查一次，包括已完成的期刊。</p>{% endblock %}
 {% block page_actions %}<a class="app-button app-button-secondary" href="/?view=changed">查看有新状态的稿件</a>{% endblock %}
 {% block content %}
 <section class="app-surface updates" aria-label="手动更新" data-active="{{ 'true' if update.active else 'false' }}">
   <div class="update-tools">
     {% for scope, label, symbol, count in [('all', '全部更新', 'refresh', enabled_count), ('working', '更新进行中稿件', 'clock', working|length), ('starred', '更新标星稿件', 'star', starred|length)] %}
-    <button type="button" class="app-button{% if scope != 'all' %} app-button-secondary{% endif %}" data-scope="{{ scope }}" {% if not count %}data-unavailable disabled{% elif update.active %}disabled{% endif %}>
+    <button type="button" class="app-button{% if scope != 'all' %} app-button-secondary{% endif %}" data-scope="{{ scope }}" {% if not count %}data-unavailable disabled{% endif %}>
       {{ icon(symbol) }} {{ label }} <span>{{ count }} 刊</span>
     </button>
     {% endfor %}
   </div>
-  <p id="update-feedback" role="status" aria-live="polite" class="{% if update.phase == 'failed' or update.outcome == 'partial' %}problem{% endif %}">
-    {% if update.active %}{{ update.message }}
-    {% elif update.request_id %}上次任务{% if update.finished_at %} · <time data-utc="{{ update.finished_at }}">{{ update.finished_at }}</time>{% endif %}：{{ update.message }}{% if update.attempted_journals %} 成功 {{ update.successful_journals }} 刊，失败 {{ update.failed_journals }} 刊。{% endif %}
-    {% else %}尚未发起更新。{% endif %}
-  </p>
+  <div class="queue-line">
+    <strong id="queue-state">{{ '本轮' if update.active else '最近一轮' }} · 并行 {{ update.running }} / {{ update.max_workers }}</strong>
+    <span id="queue-detail">{{ update.message or '尚未发起更新' }}</span>
+    <a href="/runs/latest">查看运行详情</a>
+  </div>
+  <p id="update-feedback" role="status" aria-live="polite"></p>
   {% if journals %}
+  <div class="batch-tools">
+    <label><input type="checkbox" id="select-all" {% if not enabled_count %}disabled{% endif %}> 全选</label>
+    <button type="button" class="app-button app-button-secondary" data-scope="selected" disabled>更新所选（0）</button>
+    <span id="queue-help">按期刊查询，也会同步该刊返回的其他稿件。</span>
+  </div>
   <ul class="journal-list" aria-label="逐刊更新">
     {% for j in journals %}
-    <li>
+    <li data-config="{{ j.id }}">
+      <input type="checkbox" aria-label="选择 {{ j.journal_name }}" value="{{ j.id }}" {% if not j.enabled %}disabled{% endif %}>
       <div class="journal-name">
         <strong>{% if j.short_name %}<span>{{ j.short_name }}</span> {% endif %}{{ j.journal_name }}</strong>
         <small>{{ 'Editorial Manager' if j.provider == 'editorial_manager' else 'ScholarOne' }}{% if not j.enabled %} · 已停用{% endif %}{% if j.id in working %} · 进行中{% endif %}{% if j.id in starred %} · ★ 标星{% endif %}</small>
       </div>
+      <div class="journal-progress"></div>
       <div class="journal-result">
         {% if j.query_time %}
         <small>上次查询 <time data-utc="{{ j.query_time }}">{{ j.query_time }} UTC</time></small>
         {% if j.success %}查到 {{ j.manuscripts_found }} 条记录{% else %}<span class="problem">查询失败</span>{% endif %}
         {% else %}尚未查询{% endif %}
       </div>
-      <button type="button" class="app-button app-button-secondary" data-scope="journal" data-journal="{{ j.id }}" aria-label="更新 {{ j.journal_name }}" {% if not j.enabled %}data-unavailable disabled{% elif update.active %}disabled{% endif %}>更新</button>
+      <button type="button" class="app-button app-button-secondary" data-scope="journal" data-journal="{{ j.id }}" aria-label="更新 {{ j.journal_name }}" {% if not j.enabled %}data-unavailable disabled{% endif %}>更新</button>
     </li>
     {% endfor %}
   </ul>

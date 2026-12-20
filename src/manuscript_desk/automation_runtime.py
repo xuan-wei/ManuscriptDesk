@@ -4,6 +4,10 @@ import logging
 import smtplib
 import ssl
 import threading
+import time
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from email.utils import make_msgid
@@ -27,8 +31,17 @@ def _automation_error_code(exc: Exception) -> str:
     return "automation_failed"
 
 
+@dataclass
+class _Batch:
+    owner: int
+    request_id: int
+    token: str
+    run_id: int
+    heartbeat_due: float
+
+
 class AutomationRuntime:
-    """Runs tenant schedules and serially executes the persistent run queue."""
+    """One scheduler, one bounded browser pool, and a separate serial mail lane."""
 
     def __init__(self, repository: Repository, secret_store: SecretStore, public_base_url: str):
         self.repository = repository
@@ -40,6 +53,10 @@ class AutomationRuntime:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
+
+    @property
+    def is_running(self) -> bool:
+        return bool(self.scheduler.running and self._thread and self._thread.is_alive() and not self._stop.is_set())
 
     def start(self) -> None:
         with self._lock:
@@ -68,7 +85,8 @@ class AutomationRuntime:
         thread = self._thread
         if thread and thread.is_alive():
             thread.join(timeout=10)
-        self._thread = None
+        if not thread or not thread.is_alive():
+            self._thread = None
 
     def _reload_jobs(self) -> None:
         expected = {"reload-automation-jobs"}
@@ -106,96 +124,154 @@ class AutomationRuntime:
         except Exception:
             logger.exception("failed to enqueue owner=%s job=%s", owner_user_id, job_id)
 
-    def _next_due_owner(self) -> int | None:
+    def _due_requests(self):
         now = datetime.now(timezone.utc).isoformat()
         with self.repository.connection() as conn:
-            row = conn.execute(
-                """SELECT owner_user_id FROM automation_run_requests
-                   WHERE scheduled_for<=? AND (status='queued' OR
-                   (status IN ('claimed','running') AND lease_expires_at<=?))
-                   ORDER BY scheduled_for,id LIMIT 1""",
-                (now, now),
-            ).fetchone()
-        return row[0] if row else None
-
-    def _worker_loop(self) -> None:
-        while not self._stop.is_set():
-            owner = self._next_due_owner()
-            if owner is None:
-                self._stop.wait(2)
-                continue
-            claimed = self.repository.claim_next_run(owner, self.worker_id, lease_seconds=7200)
-            if not claimed:
-                self._stop.wait(0.2)
-                continue
-            run_id = None
-            try:
-                run_id = self.repository.start_claimed_run(owner, claimed["id"], self.worker_id, claimed["claim_token"])
-                if claimed["kind"] == "update":
-                    summary = self._run_update(owner, claimed, run_id)
-                    result = summary.get("result")
-                    status = result if result in {"success", "partial", "no_changes", "failed"} else "failed"
-                elif claimed["kind"] == "email":
-                    status, summary = self._run_email(owner, claimed.get("job_id"), run_id)
-                else:
-                    raise ValueError("unsupported automation kind")
-                self.repository.finish_run(owner, run_id, status, summary, claim_token=claimed["claim_token"])
-            except Exception as exc:
-                logger.error(
-                    "automation run failed owner=%s request=%s type=%s", owner, claimed["id"], type(exc).__name__
+            return conn.execute(
+                """SELECT id,owner_user_id,kind FROM automation_run_requests
+                WHERE scheduled_for<=? AND (status='queued' OR
+                (status IN ('claimed','running') AND lease_expires_at<=?))
+                AND NOT EXISTS (
+                    SELECT 1 FROM automation_run_requests AS live
+                    WHERE live.owner_user_id=automation_run_requests.owner_user_id
+                    AND live.status IN ('claimed','running') AND live.lease_expires_at>?
                 )
-                error_code = _automation_error_code(exc)
-                if run_id is not None:
-                    self.repository.finish_run(
-                        owner,
-                        run_id,
-                        "failed",
-                        {"error": error_code},
-                        claim_token=claimed["claim_token"],
-                    )
-                else:
-                    self.repository.fail_run_request(owner, claimed["id"], {"error": error_code})
+                AND (kind!='email' OR NOT EXISTS (
+                    SELECT 1 FROM automation_run_requests AS updating
+                    WHERE updating.owner_user_id=automation_run_requests.owner_user_id
+                    AND updating.kind='update' AND updating.status IN ('queued','claimed','running')
+                    AND updating.scheduled_for<=?
+                ))
+                ORDER BY scheduled_for,id""",
+                (now, now, now, now),
+            ).fetchall()
 
-    def _run_update(self, owner: int, claimed: dict, run_id: int) -> dict:
-        payload = claimed.get("payload") or {"update_scope": "all"}
-        update_scope = payload.get("update_scope", "all")
-        if update_scope == "all":
-            summary = self.tracking.track_journals(TenantRunContext(owner, owner, claimed["id"], run_id), headless=True)
-            summary["update_scope"] = "all"
-            return summary
-        if update_scope not in {"journal", "starred", "working"}:
-            raise ValueError("invalid update scope")
-        requested_ids = payload.get("journal_config_ids")
-        if not isinstance(requested_ids, list):
-            raise ValueError(f"invalid {update_scope} update payload")
-        configs = self.repository.journal_configs_by_ids(owner, requested_ids, enabled_only=True)
-        if configs:
-            summary = self.tracking.track_journals(
-                TenantRunContext(owner, owner, claimed["id"], run_id),
-                journal_configs=configs,
-                headless=True,
-            )
-        else:
-            summary = {
-                "success": True,
-                "result": "no_changes",
-                "error": None,
-                "total_manuscripts": 0,
-                "attempted_journals": 0,
-                "successful_journals": 0,
-                "failed_journals": 0,
-                "results": {},
-                "journal_results": [],
-                "reason": "no_enabled_journal" if update_scope == "journal" else f"no_enabled_{update_scope}_journals",
-            }
-        summary.update(
-            {
-                "update_scope": update_scope,
-                "requested_journals": len(requested_ids),
-                "skipped_disabled_journals": len(requested_ids) - len(configs),
-            }
+    def _claim(self, row):
+        owner = row["owner_user_id"]
+        claimed = self.repository.claim_next_run(
+            owner, self.worker_id, lease_seconds=90 if row["kind"] == "update" else 7200, request_id=row["id"]
         )
-        return summary
+        if not claimed:
+            return None
+        try:
+            run_id = self.repository.start_claimed_run(owner, claimed["id"], self.worker_id, claimed["claim_token"])
+        except Exception:
+            self.repository.fail_run_request(
+                owner, claimed["id"], {"error": "automation_failed"}, claim_token=claimed["claim_token"]
+            )
+            raise
+        return _Batch(owner, claimed["id"], claimed["claim_token"], run_id, time.monotonic() + 20), claimed["job_id"]
+
+    def _deliver(self, batch, job_id):
+        try:
+            status, summary = self._run_email(batch.owner, job_id, batch.run_id)
+        except Exception as exc:
+            status, summary = "failed", {"error": _automation_error_code(exc)}
+        self.repository.finish_run(batch.owner, batch.run_id, status, summary, claim_token=batch.token)
+
+    def _query(self, batch, config):
+        context = TenantRunContext(batch.owner, batch.owner, batch.request_id, batch.run_id)
+        try:
+            result = self.tracking._track_one(context, config, True)
+        except Exception:
+            result = {"success": False, "error_code": "tracking_failed"}
+        self.repository.checkpoint_journal(batch.owner, batch.request_id, batch.token, config["id"], result)
+
+    def _worker_loop(self):
+        limit = self.tracking.max_workers
+        batches = deque()
+        pending = {}
+        mail = None
+        with (
+            ThreadPoolExecutor(max_workers=limit, thread_name_prefix="journal") as pool,
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="mail") as mail_pool,
+        ):
+            while not self._stop.is_set():
+                try:
+                    completed = []
+                    for future in list(pending):
+                        if future.done():
+                            batch = pending.pop(future)
+                            if future is mail:
+                                mail = None
+                            try:
+                                future.result()
+                                if batch in batches and batch not in completed:
+                                    completed.append(batch)
+                            except Exception as exc:
+                                # Stop renewing a broken claim. A new generation recovers
+                                # only the uncommitted journals after lease expiry.
+                                logger.error(
+                                    "automation checkpoint failed owner=%s request=%s type=%s",
+                                    batch.owner,
+                                    batch.request_id,
+                                    type(exc).__name__,
+                                )
+                                if batch in batches:
+                                    batches.remove(batch)
+                    busy = {b.owner for b in batches} | {b.owner for b in pending.values()}
+                    for row in self._due_requests():
+                        owner = row["owner_user_id"]
+                        if owner in busy:
+                            continue
+                        busy.add(owner)
+                        if row["kind"] == "email" and mail is not None:
+                            continue
+                        if row["kind"] == "update" and len(batches) >= limit:
+                            continue
+                        claim = self._claim(row)
+                        if claim:
+                            batch, job_id = claim
+                            if row["kind"] == "email":
+                                mail = mail_pool.submit(self._deliver, batch, job_id)
+                                pending[mail] = batch
+                            else:
+                                batches.append(batch)
+                    for batch in list(batches):
+                        if time.monotonic() >= batch.heartbeat_due:
+                            if not self.repository.heartbeat_run_claim(
+                                batch.owner, batch.request_id, self.worker_id, batch.token, lease_seconds=90
+                            ):
+                                batches.remove(batch)
+                            batch.heartbeat_due = time.monotonic() + 20
+                    # Seal just-completed batches before another owner fills the last slot.
+                    for batch in completed:
+                        if batch in batches and batch not in pending.values():
+                            try:
+                                state, _ = self.repository.dispatch_journal(
+                                    batch.owner, batch.request_id, batch.token, batch.run_id, reserve=False
+                                )
+                            except LookupError:
+                                state = "lost"
+                            if state != "waiting":
+                                batches.remove(batch)
+                    # Only reserve when a browser slot is free. Rotate after each
+                    # dispatch, and poll even when no existing browser has finished.
+                    remaining = len(batches)
+                    while remaining and not self._stop.is_set():
+                        capacity = len(pending) - int(mail is not None) < limit
+                        batch = batches[0]
+                        if not capacity:
+                            break
+                        try:
+                            action, config = self.repository.dispatch_journal(
+                                batch.owner, batch.request_id, batch.token, batch.run_id
+                            )
+                        except LookupError:
+                            action = "lost"
+                        batches.popleft()
+                        remaining -= 1
+                        if action == "dispatch":
+                            pending[pool.submit(self._query, batch, config)] = batch
+                            remaining = len(batches)
+                        if action in ("dispatch", "waiting"):
+                            batches.append(batch)
+                except Exception as exc:
+                    logger.error("automation dispatcher error type=%s", type(exc).__name__)
+                if pending:
+                    wait(pending, timeout=0.4, return_when=FIRST_COMPLETED)
+                else:
+                    self._stop.wait(0.4)
 
     def _run_email(self, owner: int, job_id: int | None, run_id: int) -> tuple[str, dict]:
         if job_id is None:

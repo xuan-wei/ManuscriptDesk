@@ -772,13 +772,13 @@ def test_manuscript_navigation_includes_ongoing_and_hidden(tmp_path):
     assert not soup.select("tbody .collapse")
 
 
-def test_manuscript_update_buttons_and_automation_tabs_are_accessible():
+def test_manuscript_update_buttons_and_separate_run_pages():
     root = Path(__file__).parents[1]
     manuscript_template = (root / "src/manuscript_desk/templates/index.html").read_text()
     automation_template = (root / "src/manuscript_desk/templates/automation.html").read_text()
     automation_script = (root / "src/manuscript_desk/static/automation.js").read_text()
 
-    assert manuscript_template.count("journal-update-btn") >= 2
+    assert "journal-update-btn" in manuscript_template and "button.disabled = running" not in manuscript_template
     script = (root / "src/manuscript_desk/static/ui/desk.js").read_text()
     assert 'data-do="update"' in manuscript_template
     assert "manualUpdate(m.journal_config_id, b)" in script
@@ -787,21 +787,17 @@ def test_manuscript_update_buttons_and_automation_tabs_are_accessible():
         "JSON.stringify({update_scope: 'journal', journal_config_ids: [Number(journalConfigId)]})"
         in manuscript_template
     )
-    assert automation_template.index(">自动化设置</button>") < automation_template.index(">最新运行</button>")
-    assert automation_template.index(">最新运行</button>") < automation_template.index(">运行日志</button>")
-    assert 'id="tab-settings" type="button" role="tab" aria-selected="true"' in automation_template
-    assert 'id="panel-settings" role="tabpanel" aria-labelledby="tab-settings" tabindex="0">' in automation_template
-    assert 'role="tablist"' in automation_template
-    assert automation_template.count('role="tabpanel"') == 3
-    for key in ("ArrowRight", "ArrowLeft", "Home", "End"):
-        assert key in automation_script
-    assert "const latestRun = runs.runs[0] || null;" in automation_script
-    assert "const history = runs.runs.slice(1);" in automation_script
+    assert 'role="tablist"' not in automation_template
+    assert 'id="panel-settings"' in automation_template and 'class="run-table"' not in automation_template
+    assert "/api/automation/runs" not in automation_script
+    log_script = (root / "src/manuscript_desk/static/ui/runs.js").read_text()
+    assert "/api/automation/smtp" not in log_script
+    assert "/api/automation/jobs" not in log_script
 
 
 def test_automation_run_log_shows_safe_troubleshooting_detail():
     root = Path(__file__).parents[1]
-    automation_script = (root / "src/manuscript_desk/static/automation.js").read_text()
+    automation_script = (root / "src/manuscript_desk/static/ui/runs.js").read_text()
 
     # Source, scope, and per-failure diagnostics render as fixed Chinese labels.
     assert "手动运行" in automation_script and "定时任务" in automation_script
@@ -991,7 +987,10 @@ def test_update_workspace_scopes_and_query_history(tmp_path):
         assert response.status_code == 202
         assert start(scope).json()["created"] is False
         if scope == "working":
-            assert start("starred").status_code == 409
+            addition = start("starred")
+            assert addition.status_code == 202 and addition.json()["added"] == 1
+            assert addition.json()["request_id"] == response.json()["request_id"]
+            scope, expected = "mixed", [active, starred]
         assert 'data-active="true"' in client.get("/updates").text
         claim = repo.claim_next_run(owner, "worker")
         assert claim["payload"]["update_scope"] == scope
@@ -1027,6 +1026,7 @@ def test_manual_journal_update_is_scoped_and_tenant_safe(tmp_path):
     assert started.status_code == 202
     with repo.connection() as conn:
         payload = json.loads(conn.execute("SELECT payload_json FROM automation_run_requests").fetchone()[0])
+    assert payload.pop("queue") == [{"journal_config_id": own, "state": "queued", "scopes": ["journal"]}]
     assert payload == {"update_scope": "journal", "journal_config_ids": [own]}
 
     repo.finish_run(
@@ -1259,11 +1259,11 @@ def test_automation_runs_api_uses_job_or_request_kind(tmp_path):
     assert run["job_name"] == "手动"
     assert "summary" in run and "summary_json" not in run
     assert run["summary"]["message_code"] == "historical_summary_unavailable"
-    page = client.get("/automation")
+    page = client.get("/runs")
     assert page.status_code == 200
     assert 'class="run-table"' in page.text
     assert 'id="run-summary-dialog"' not in page.text
-    script = (Path(__file__).parents[1] / "src/manuscript_desk/static/automation.js").read_text()
+    script = (Path(__file__).parents[1] / "src/manuscript_desk/static/ui/runs.js").read_text()
     assert "summary_json" not in script
     assert "data-run-summary" not in script
     assert "部分完成" in script and "没有发现变化" in script
@@ -1711,7 +1711,7 @@ def test_update_status_explains_persistence_conflict_without_raw_details():
     assert status["error_code"] == "persistence_conflict"
     assert status["message"] == "期刊数据保存冲突，本次更新未保存，原有数据已保留。"
     assert "PRIVATE" not in str(status)
-    script = (Path(__file__).parents[1] / "src/manuscript_desk/static/automation.js").read_text()
+    script = (Path(__file__).parents[1] / "src/manuscript_desk/static/ui/runs.js").read_text()
     assert "persistence_conflict: '期刊数据保存冲突，本次更新未保存，原有数据已保留'" in script
 
 
@@ -1826,3 +1826,254 @@ def test_batch_and_regroup_roll_back_on_failure(tmp_path):
     assert batch("hide", "ABC", [snapshot]).is_success
     assert repo.hidden_ids(owner) == {"C"} and repo.effectively_hidden_ids(owner) == set("ABC")
     assert client.post("/api/journey-regroup", json=plan, headers=headers).status_code == 409
+
+
+def test_run_pages_nav_permissions_and_live_scheduler(tmp_path):
+    from types import SimpleNamespace
+
+    repo, _, _, app = build(tmp_path)
+    add_user(repo, "alice@example.test")
+    add_user(repo, "admin@example.test", admin=True)
+    client = TestClient(app)
+    admin = TestClient(app)
+    html_login(admin, "admin@example.test")
+    for path in ("/runs", "/runs/latest"):
+        assert client.get(path, follow_redirects=False).headers["location"] == "/login"
+        assert admin.get(path, follow_redirects=False).headers["location"] == "/admin/users"
+    html_login(client, "alice@example.test")
+    for path in ("/runs", "/runs/latest", "/automation"):
+        response = client.get(path)
+        assert response.status_code == 200
+        page = BeautifulSoup(response.text, "html.parser")
+        assert page.select_one('nav [aria-current="page"]')["href"] == path
+        assert [x["href"] for x in page.select('[aria-labelledby="nav-runs"] a')] == ["/runs/latest", "/runs"]
+        assert bool(page.select_one("#job-form")) == (path == "/automation")
+        assert bool(page.select_one("#run-list")) == (path != "/automation")
+        assert bool(page.select_one("#result")) == (path == "/runs")
+    assert not client.get("/api/automation/jobs").json()["scheduler"]["available"]
+    app.state.automation_runtime = SimpleNamespace(is_running=True)
+    for live in (True, False):
+        app.state.automation_runtime.is_running = live
+        for path in ("/api/automation/jobs", "/api/scheduler/status"):
+            state = client.get(path).json()["scheduler"]
+            assert state["is_running"] is live and state["available"]
+
+
+def test_retry_button_only_enqueues_owned_failures_and_rechecks_eligibility(tmp_path):
+    repo, _, _, app = build(tmp_path)
+    owner = add_user(repo, "alice@example.test")
+    bob = add_user(repo, "bob@example.test")
+
+    def journal(user, n):
+        return repo.create_journal_config(
+            user, {"journal_name": f"Synthetic {n}", "journal_url": "https://example.test", "username": "a"}
+        )
+
+    good = journal(owner, 0)
+    bad = [journal(owner, n) for n in range(1, 8)]
+    foreign = journal(bob, 1)
+    repo.enqueue_run(owner, "update", datetime.now(timezone.utc).replace(microsecond=0).isoformat())
+    claimed = repo.claim_next_run(owner, "w")
+    run = repo.start_claimed_run(owner, claimed["id"], "w")
+    repo.finish_run(
+        owner,
+        run,
+        "partial",
+        {
+            "result": "partial",
+            "attempted_journals": 8,
+            "failed_journals": 7,
+            "successful_journals": 1,
+            "journal_results": [{"journal_config_id": good, "success": True}]
+            + [
+                {
+                    "journal_config_id": i,
+                    "success": False,
+                    "error_code": "browser_timeout",
+                    "diagnostic_code": "provider_login_response_timeout",
+                    "retry_count": 1,
+                }
+                for i in bad
+            ],
+        },
+    )
+    client = TestClient(app)
+    html_login(client, "alice@example.test")
+    row = client.get("/api/automation/runs?latest=true").json()["runs"][0]
+    assert row["run_id"] == run and len(row["summary"]["failures"]) == 5
+    assert row["summary"]["failures"][0]["retry_count"] == 1
+    assert [t["config_id"] for t in row["retry_targets"]] == bad
+    assert "failed_config_ids" not in row["summary"]
+    url = f"/api/automation/runs/{run}/retry"
+    headers = {"X-CSRF-Token": session_csrf(client)}
+    assert client.post(url, json={"expected_ids": bad}).status_code == 403
+    other = TestClient(app)
+    html_login(other, "bob@example.test")
+    assert not other.get("/api/automation/runs").json()["runs"]
+    assert (
+        other.post(url, json={"expected_ids": [foreign]}, headers={"X-CSRF-Token": session_csrf(other)}).status_code
+        == 404
+    )
+
+    def retry(ids):
+        return client.post(url, json={"expected_ids": ids}, headers=headers)
+
+    for ids in ([good], bad + [foreign], [True], [], None):
+        assert retry(ids).status_code == 409
+    with repo.connection() as conn:
+        conn.execute("UPDATE journal_configs SET enabled=0 WHERE id=?", (bad[0],))
+        conn.execute(
+            "INSERT INTO query_logs(owner_user_id,journal_config_id,journal,success,query_time) VALUES(?,?,'Recovered',1,datetime('now','+1 minute'))",
+            (owner, bad[1]),
+        )
+    assert retry(bad).status_code == 409
+    assert not repo.active_update_request(owner)
+    assert retry(bad[2:]).status_code == 202
+    duplicate = retry(bad[2:])
+    assert duplicate.status_code == 200 and duplicate.json()["reused"] == len(bad[2:]) and not duplicate.json()["count"]
+    queued = repo.active_update_request(owner)
+    assert queued["source"] == "retry" and queued["payload"] == {
+        "update_scope": "failed",
+        "journal_config_ids": bad[2:],
+    }
+    assert (
+        client.post(
+            "/api/update", json={"update_scope": "failed", "journal_config_ids": [good]}, headers=headers
+        ).status_code
+        == 400
+    )
+
+
+def test_legacy_retry_uses_matching_logs_and_latest_is_per_kind(tmp_path):
+    repo, _, _, app = build(tmp_path)
+    owner = add_user(repo, "alice@example.test")
+    config = repo.create_journal_config(
+        owner, {"journal_name": "Journal", "journal_url": "https://example.test", "username": "a"}
+    )
+    summary = json.dumps(
+        {
+            "failed_journals": 1,
+            "attempted_journals": 1,
+            "failures": [{"code": "provider_login_failed", "journal_name": "Journal"}],
+        }
+    )
+    with repo.connection() as conn:
+
+        def run(kind):
+            req = conn.execute(
+                "INSERT INTO automation_run_requests(owner_user_id,kind,source,scheduled_for,status) VALUES(?,?,'manual',CURRENT_TIMESTAMP,'failed')",
+                (owner, kind),
+            ).lastrowid
+            return conn.execute(
+                "INSERT INTO automation_job_runs(owner_user_id,request_id,status,started_at,finished_at,summary_json) VALUES(?,?,'failed','2026-10-01 02:00:00','2026-10-01 02:01:00',?)",
+                (owner, req, summary),
+            ).lastrowid
+
+        email = run("email")
+        for _ in range(51):
+            update = run("update")
+    assert not repo.list_automation_runs(owner, latest=True)[0]["retry_targets"]
+    with repo.connection() as conn:
+        conn.execute(
+            "INSERT INTO query_logs(owner_user_id,journal_config_id,journal,success,query_time) VALUES(?,?,'Journal',0,'2026-10-01 02:00:52')",
+            (owner, config),
+        )
+    client = TestClient(app)
+    html_login(client, "alice@example.test")
+    latest = client.get("/api/automation/runs?latest=true").json()["runs"]
+    assert [r["run_id"] for r in latest] == [update, email]
+    assert latest[0]["retry_targets"] == [{"config_id": config, "name": "Journal"}]
+    assert latest[1]["retry_targets"] == []
+    assert len(client.get("/api/automation/runs").json()["runs"]) == 50
+    with repo.connection() as conn:
+        conn.execute(
+            "INSERT INTO query_logs(owner_user_id,journal_config_id,journal,success,query_time) VALUES(?,?,'Journal',1,'2026-10-01 02:00:59')",
+            (owner, config),
+        )
+    assert not repo.list_automation_runs(owner, latest=True)[0]["retry_targets"]
+
+
+def test_selected_updates_overlap_and_public_queue(tmp_path):
+    repo, _, _, app = build(tmp_path)
+    alice = add_user(repo, "alice@example.test")
+    bob = add_user(repo, "bob@example.test")
+
+    def create(name, owner=alice):
+        return repo.create_journal_config(
+            owner,
+            {
+                "journal_name": name,
+                "journal_url": "https://example.test",
+                "username": "private-user",
+                "credential_ref": "private-ref",
+            },
+        )
+
+    a, b, c = [create(n) for n in "ABC"]
+    foreign = create("A", bob)
+    client = TestClient(app)
+    html_login(client, "alice@example.test")
+    headers = {"X-CSRF-Token": session_csrf(client)}
+
+    def post(ids):
+        return client.post("/api/update", json={"update_scope": "selected", "journal_config_ids": ids}, headers=headers)
+
+    assert post([a, foreign]).status_code == 404 and not repo.active_update_request(alice)
+    for ids in ([], [True], [a, 2**64], ["1"]):
+        assert post(ids).status_code == 400
+    assert post([a, b, b]).json()["added"] == 2
+    more = post([b, c]).json()
+    assert (more["added"], more["reused"]) == (1, 1)
+    assert post([c]).status_code == 200
+    assert client.post("/api/update", headers=headers).json()["reused"] == 3
+    claim = repo.claim_next_run(alice, "worker")
+    run = repo.start_claimed_run(alice, claim["id"], "worker", claim["claim_token"])
+    repo.dispatch_journal(alice, claim["id"], claim["claim_token"], run)
+    status = client.get("/api/update/status").json()
+    assert status["running"] == 1 and status["queued"] == 2 and len(status["journals"]) == 3
+    assert all(s not in str(status) for s in ("private-user", "private-ref", claim["claim_token"], "scopes"))
+    assert claim["claim_token"] not in client.get("/api/automation/jobs").text
+    assert not repo.active_update_request(bob)
+
+
+def test_shortcut_joins_all_and_finishes_only_its_scope(tmp_path):
+    repo, _, _, app = build(tmp_path, shortcut_wait_seconds=0.04, shortcut_poll_seconds=0.01)
+    owner = add_user(repo, "alice@example.test")
+    a, b = [
+        repo.create_journal_config(
+            owner, {"journal_name": n, "journal_url": "https://example.test", "username": "sample"}
+        )
+        for n in ["A", "B"]
+    ]
+    repo.save_manuscript(
+        owner,
+        a,
+        {
+            "original_id": "a",
+            "manuscript_id": "a",
+            "title": "Starred paper",
+            "status": "Revision",
+            "recorded_at": "2025-01-01 01:00:00",
+        },
+    )
+    repo.toggle_star(owner, "a")
+    repo.create_api_token(owner, "synthetic-token", "test", ["starred:update", "starred:read"])
+    rid = repo.enqueue_run(owner, "update", datetime.now(timezone.utc).isoformat())["request"]["id"]
+    fresh = TestClient(app)
+    pending = fresh.get("/update_starred?api=synthetic-token")
+    continuation = BeautifulSoup(pending.text, "html.parser").select_one('a[href*="continue="]')["href"]
+    assert fresh.get(continuation.replace("update_starred", "update_working")).status_code == 401
+    token = repo.claim_next_run(owner, "worker")["claim_token"]
+    run = repo.start_claimed_run(owner, rid, "worker", token)
+    assert repo.dispatch_journal(owner, rid, token, run)[1]["id"] == a
+    repo.checkpoint_journal(
+        owner,
+        rid,
+        token,
+        a,
+        {"success": True, "manuscripts": [{"original_id": "a", "manuscript_id": "a", "title": "Starred paper"}]},
+    )
+    result = fresh.get(continuation)
+    assert result.status_code == 200 and "已更新 1/1 个标星期刊" in result.text
+    assert repo.active_update_request(owner)["queue"][-1]["journal_config_id"] == b
+    assert "1/2" not in result.text

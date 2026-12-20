@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% from "_macros.html" import csrf_input, form_errors %}
 {% block title %}快捷指令 · Manuscript Desk{% endblock %}{% block body_class %}page-shortcuts{% endblock %}
-{% block eyebrow %}<p class="app-eyebrow">WORKFLOW</p>{% endblock %}{% block page_title %}快捷指令{% endblock %}{% block page_description %}<p>为受信任的设备生成只读与更新链接，并管理链接使用的网站地址和 Token。</p>{% endblock %}
+{% block page_title %}快捷指令{% endblock %}{% block page_description %}<p>为受信任的设备生成只读与更新链接，并管理链接使用的网站地址和 Token。</p>{% endblock %}
 {% block content %}
 <div class="account-stack">{{ form_errors(error, errors) }}{% if success %}<div class="account-alert account-alert-success" role="status">{{ success }}</div>{% endif %}<div class="account-live" aria-live="polite"></div>
   <section class="account-card"><div class="account-section-head"><div><h2>网站地址</h2><p>系统无法判断你从外部访问时使用的域名、IP 和端口，请手动填写快捷指令实际访问的地址。</p></div></div><form class="account-form" method="post" action="/shortcuts/base-url">{{ csrf_input(csrf_token) }}<div class="account-field"><label for="shortcut_base_url">当前网站地址</label><input class="account-input" id="shortcut_base_url" name="base_url" type="url" value="{{ shortcut_base_url or '' }}" placeholder="例如：https://desk.example.com 或 http://203.0.113.20:8008" maxlength="2048" required><p class="account-help">可以包含部署路径和端口；不能包含账号密码、查询参数或 #片段。修改地址不会撤销已有 Token。</p></div><button class="account-button" type="submit">保存网站地址</button></form></section>

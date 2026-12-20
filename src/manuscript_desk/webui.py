@@ -38,6 +38,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from jinja2 import ChoiceLoader, FileSystemLoader
 
+from . import update_queue
 from .accounts import AccountService, InvitationConflict
 from .captcha import CaptchaService
 from .provider_origins import get_provider_origin, normalize_provider_url
@@ -54,6 +55,7 @@ from .security import (
     verify_password,
 )
 from .timezones import DEFAULT_TIMEZONE, profile_timezone_choices, validate_timezone
+from .tracking_service import _configured_max_workers
 
 SESSION_COOKIE = "session_token"
 ANON_CSRF_COOKIE = "anon_csrf"
@@ -103,16 +105,25 @@ _UPDATE_MESSAGES = {
     "no_enabled_journals": "尚未启用期刊配置，请先在期刊配置页面添加或启用期刊。",
     "no_enabled_journal": "该期刊当前未启用，请先在期刊配置页面启用后再更新。",
     "browser_start_failed": "自动化浏览器无法启动，请联系管理员检查运行环境。",
-    "browser_tab_crashed": "期刊页面的浏览器会话崩溃，系统重试后仍未完成，请稍后再试。",
+    "browser_tab_crashed": "期刊页面的浏览器会话崩溃，请稍后再试。",
     "browser_timeout": "期刊页面响应超时，请稍后重试。",
     "credentials_unavailable": "该期刊的登录凭据不可用，请检查期刊配置。",
-    "provider_login_failed": "无法登录期刊系统，请检查账号、密码或期刊登录状态。",
+    "provider_login_failed": "未能确认期刊登录，请查看运行日志。",
     "provider_unavailable": "期刊系统当前不可用，请稍后重试。",
     "unsafe_provider_redirect": "期刊页面跳转到了不受信任的地址，本次更新已停止。",
     "empty_result_anomaly": "期刊返回了异常的空结果，原有稿件数据已保留。",
     "tracking_failed": "期刊数据更新失败，请稍后重试或联系管理员。",
     "persistence_conflict": "期刊数据保存冲突，本次更新未保存，原有数据已保留。",
     "automation_failed": "后台更新任务失败，请稍后重试或联系管理员。",
+}
+
+
+_LOGIN_MESSAGES = {
+    "provider_login_rejected": "期刊系统拒绝登录，请检查账号密码。",
+    "provider_login_verification": "需要人工验证或账号受限，请到期刊网站确认。",
+    "provider_login_page_unavailable": "期刊登录页面暂时不可用。",
+    "provider_login_response_timeout": "等待期刊登录结果超时。",
+    "provider_author_dashboard_unavailable": "期刊作者工作台暂时不可用。",
 }
 
 
@@ -172,6 +183,11 @@ def _update_status_view(request_item: dict | None, last_db_update: str | None = 
         message = "更新已取消。"
     elif phase == "failed":
         message = _UPDATE_MESSAGES.get(error_code, _UPDATE_MESSAGES["tracking_failed"])
+        failures = summary.get("failures") or []
+        if len(failures) == 1:
+            message = _LOGIN_MESSAGES.get(failures[0].get("diagnostic_code"), message)
+            if failures[0].get("retry_count") == 1:
+                message += "已自动重试 1 次。"
     elif result == "success":
         message = f"更新完成，找到 {int(summary.get('total_manuscripts') or 0)} 篇稿件。"
     elif result == "partial":
@@ -1486,7 +1502,7 @@ def install_ui(
             "database": "ok" if database_ok else "error",
             "schema": schema_version,
             "mail": mail,
-            "scheduler": "external worker",
+            "scheduler": "运行中" if scheduler_state()["is_running"] else "未运行",
             "checked_at": _now_iso(),
         }
         return render("admin_health.html", request, session, health=health)
@@ -1596,6 +1612,16 @@ def install_ui(
             enabled_count=sum(j["enabled"] for j in journals),
             update=current_update_status(owner),
         )
+
+    @app.get("/runs/latest", response_class=HTMLResponse)
+    @app.get("/runs", response_class=HTMLResponse)
+    async def runs_page(request: Request):
+        session = get_session(request)
+        if not session:
+            return redirect("/login")
+        if session["is_admin"]:
+            return redirect("/admin/users")
+        return render("runs.html", request, session, latest=request.url.path == "/runs/latest")
 
     @app.get("/automation", response_class=HTMLResponse)
     async def automation_page(request: Request):
@@ -2027,7 +2053,7 @@ def install_ui(
                 return JSONResponse({"detail": f"没有包含{label}稿件的已启用期刊。"}, status_code=409)
             payload = {"update_scope": scope, "journal_config_ids": ids}
         else:
-            if payload.get("update_scope") != "journal":
+            if payload.get("update_scope") not in ("journal", "selected"):
                 return JSONResponse({"detail": "更新请求格式无效"}, status_code=400)
             try:
                 normalized = repository._normalize_run_payload(owner, "update", payload)
@@ -2036,7 +2062,7 @@ def install_ui(
             except ValueError:
                 return JSONResponse({"detail": "更新请求格式无效"}, status_code=400)
             enabled = repository.journal_configs_by_ids(owner, normalized["journal_config_ids"], enabled_only=True)
-            if not enabled:
+            if len(enabled) != len(normalized["journal_config_ids"]):
                 return JSONResponse(
                     {
                         "active": False,
@@ -2057,24 +2083,48 @@ def install_ui(
             requested_by_user_id=owner,
             payload=payload,
         )
-        if not enqueue["created"] and enqueue.get("coverage") == "different":
-            active_id = enqueue["request"]["id"]
-            return JSONResponse(
-                {
-                    "active": True,
-                    "phase": enqueue["request"]["status"],
-                    "outcome": None,
-                    "request_id": active_id,
-                    "error_code": "update_conflict",
-                    "message": "另一项不同范围的更新正在进行，请等待完成后重试。",
-                    "created": False,
-                },
-                status_code=409,
-            )
         item = repository.get_run_request(owner, enqueue["request"]["id"])
-        response = _update_status_view(item)
-        response["created"] = enqueue["created"]
-        return JSONResponse(response, status_code=202 if enqueue["created"] else 200)
+        response = queue_view(item)
+        response.update(created=enqueue["created"], added=enqueue["added"], reused=enqueue["reused"])
+        return JSONResponse(response, status_code=202 if enqueue["added"] else 200)
+
+    def queue_view(item, last_update=None):
+        response = _update_status_view(item, last_update)
+        tracking = getattr(getattr(app.state, "automation_runtime", None), "tracking", None)
+        response["max_workers"] = tracking.max_workers if tracking else _configured_max_workers(None)
+        now = datetime.now(timezone.utc)
+        journals = []
+        for row in (item or {}).get("queue", []):
+            state = row["state"]
+            if not response["active"] and state in ("running", "queued"):
+                continue
+            start = _parse_utc(row.get("started_at"))
+            end = _parse_utc(row.get("finished_at")) or now
+            entry = {
+                "journal_config_id": row["journal_config_id"],
+                "state": state,
+                "elapsed_seconds": max(0, int((end - start).total_seconds())) if start else 0,
+                "manuscripts_found": row.get("manuscripts_found", 0),
+                "retry_count": row.get("retry_count", 0),
+            }
+            if state == "failed":
+                entry["message"] = _LOGIN_MESSAGES.get(
+                    row.get("diagnostic_code"),
+                    _UPDATE_MESSAGES.get(row.get("error_code"), _UPDATE_MESSAGES["tracking_failed"]),
+                )
+            journals.append(entry)
+        response["journals"] = journals
+        response["running"] = sum(j["state"] == "running" for j in journals)
+        response["queued"] = sum(j["state"] == "queued" for j in journals)
+        if response["active"] and journals:
+            response["successful_journals"] = sum(j["state"] == "success" for j in journals)
+            response["failed_journals"] = sum(j["state"] == "failed" for j in journals)
+            response["attempted_journals"] = response["successful_journals"] + response["failed_journals"]
+            response["total_manuscripts"] = sum(j["manuscripts_found"] for j in journals)
+            response["message"] = (
+                f"正在更新 {response['running']} 刊，排队 {response['queued']} 刊，本轮共 {len(journals)} 刊。"
+            )
+        return response
 
     @app.get("/api/update/status")
     async def api_update_status(request: Request):
@@ -2084,38 +2134,42 @@ def install_ui(
         return current_update_status(session["user_id"])
 
     def current_update_status(owner: int) -> dict:
-        active = repository.active_update_request(owner)
         with repository.connection() as conn:
             row = conn.execute(
-                "SELECT id FROM automation_run_requests WHERE owner_user_id=? AND kind='update' ORDER BY id DESC LIMIT 1",
+                """SELECT id FROM automation_run_requests WHERE owner_user_id=? AND kind='update'
+                   ORDER BY (status IN ('queued','claimed','running')) DESC, id DESC LIMIT 1""",
                 (owner,),
             ).fetchone()
             last_update = conn.execute(
                 "SELECT MAX(recorded_at) FROM manuscript_records WHERE owner_user_id=?", (owner,)
             ).fetchone()[0]
         latest = repository.get_run_request(owner, row["id"]) if row else None
-        return _update_status_view(active or latest, last_update)
+        return queue_view(latest, last_update)
+
+    def scheduler_state() -> dict:
+        runtime = getattr(app.state, "automation_runtime", None)
+        return {"is_running": bool(runtime and runtime.is_running), "available": runtime is not None}
 
     @app.get("/api/scheduler/status")
     async def api_scheduler_status(request: Request):
         session, error = api_guard(request)
         if error:
             return error
-        return {"success": True, "scheduler": {"is_running": False, "next_run_time": "由独立调度器管理"}}
+        return {"success": True, "scheduler": scheduler_state()}
 
     @app.post("/api/scheduler/start")
     async def api_scheduler_start(request: Request):
         session, error = api_guard(request, write=True)
         if error:
             return error
-        return {"success": True, "message": "调度由独立 worker 管理，此实例不内嵌调度器。"}
+        return {"success": True, "message": "调度器随服务启动和停止，不能从网页单独控制。"}
 
     @app.post("/api/scheduler/stop")
     async def api_scheduler_stop(request: Request):
         session, error = api_guard(request, write=True)
         if error:
             return error
-        return {"success": True, "message": "调度由独立 worker 管理，此实例不内嵌调度器。"}
+        return {"success": True, "message": "调度器随服务启动和停止，不能从网页单独控制。"}
 
     # ===================================================================
     # Tenant automation API (owner-scoped)
@@ -2162,7 +2216,7 @@ def install_ui(
             "jobs": jobs,
             "active_update": active_update,
             "scheduler": {
-                "is_running": False,
+                **scheduler_state(),
                 "is_check_running": active_update is not None,
             },
         }
@@ -2265,7 +2319,9 @@ def install_ui(
         item = enqueue["request"]
         return {
             "success": True,
-            "status": "queued" if enqueue["created"] else "already_active",
+            "status": "queued" if enqueue["created"] or enqueue["added"] else "already_active",
+            "added": enqueue["added"],
+            "reused": enqueue["reused"],
             "request_id": item["id"],
             "request": repository.get_run_request(owner, item["id"]),
         }
@@ -2285,7 +2341,11 @@ def install_ui(
         session, error = api_guard(request, write=True)
         if error:
             return error
-        if not repository.delete_automation_job(session["user_id"], job_id):
+        try:
+            deleted = repository.delete_automation_job(session["user_id"], job_id)
+        except ValueError:
+            return JSONResponse({"detail": "任务仍在运行，请在结束后删除。"}, status_code=409)
+        if not deleted:
             return JSONResponse({"detail": "任务不存在"}, status_code=404)
         return {"success": True}
 
@@ -2306,14 +2366,39 @@ def install_ui(
         session, error = api_guard(request, write=True)
         if error:
             return error
-        return {"success": True, "message": "任务由独立调度 worker 加载。"}
+        return {"success": True, "message": "任务列表已刷新；调度器每分钟同步一次设置。"}
 
     @app.get("/api/automation/runs")
-    async def api_runs(request: Request):
+    async def api_runs(request: Request, latest: bool = False):
         session, error = api_guard(request)
         if error:
             return error
-        return {"runs": repository.list_automation_runs(session["user_id"], limit=50)}
+        owner = session["user_id"]
+        return {
+            "runs": repository.list_automation_runs(owner, limit=50, latest=latest),
+            "update_active": bool(repository.active_update_request(owner)),
+        }
+
+    @app.post("/api/automation/runs/{run_id}/retry")
+    async def retry_failed(request: Request, run_id: int):
+        session, error = api_guard(request, write=True)
+        if error:
+            return error
+        if session["is_admin"]:
+            return JSONResponse({"detail": "请使用普通用户账号。"}, status_code=403)
+        try:
+            body = await request.json()
+            if not isinstance(body, dict) or set(body) != {"expected_ids"}:
+                raise ValueError("invalid request")
+            queued = repository.retry_failed_update(session["user_id"], run_id, body["expected_ids"])
+        except (LookupError, PermissionError):
+            return JSONResponse({"detail": "运行记录或期刊已不存在。"}, status_code=404)
+        except ValueError:
+            return JSONResponse({"detail": "可重试的期刊已变化或无法确认，请刷新列表。"}, status_code=409)
+        return JSONResponse(
+            {"request_id": queued["request"]["id"], "count": queued["added"], "reused": queued["reused"]},
+            status_code=202 if queued["added"] else 200,
+        )
 
     @app.get("/api/automation/smtp")
     async def api_get_smtp(request: Request):
@@ -2562,13 +2647,24 @@ def install_ui(
         except (ValueError, TypeError, KeyError, json.JSONDecodeError):
             return None
 
-    async def wait_for_update(request: Request, owner: int, request_id: int) -> tuple[dict | None, bool]:
+    def shortcut_rows(item, scope):
+        return [row for row in item.get("queue", []) if scope in row["scopes"]]
+
+    async def wait_for_update(request: Request, owner: int, request_id: int, scope: str) -> tuple[dict | None, bool]:
         deadline = time.monotonic() + shortcut_wait_seconds
         while True:
             item = await asyncio.to_thread(repository.get_run_request, owner, request_id)
             if not item or item.get("kind") != "update":
                 return None, False
+            # Only report results from the authorized scope, even if other work
+            # joins the batch. No need to wait for an unrelated slow journal.
+            rows = shortcut_rows(item, scope)
+            if rows and all(row["state"] not in ("queued", "running") for row in rows):
+                summary = update_queue.summarize(rows, scope)
+                return {"status": "finished", "result": summary["result"], "summary": summary}, False
             if not item.get("active"):
+                if item["payload"].get("update_scope") != scope:
+                    return {"status": "cancelled"}, False
                 return item, False
             if time.monotonic() >= deadline:
                 return item, True
@@ -2674,7 +2770,7 @@ def install_ui(
                 not token_row
                 or not current
                 or current.get("kind") != "update"
-                or (current.get("payload") or {}).get("update_scope") != update_scope
+                or (current["payload"].get("update_scope") != update_scope and not shortcut_rows(current, update_scope))
             ):
                 return HTMLResponse("<h3>链接无效或已失效</h3>", status_code=401)
         else:
@@ -2704,11 +2800,9 @@ def install_ui(
                 owner,
                 payload={"update_scope": update_scope, "journal_config_ids": config_ids},
             )
-            if not enqueue["created"] and enqueue.get("coverage") == "different":
-                return shortcut_response(request, owner, update_scope, "另一项更新正在进行，请稍后重试")
             request_id = enqueue["request"]["id"]
             token_id = token["id"]
-        item, timed_out = await wait_for_update(request, owner, request_id)
+        item, timed_out = await wait_for_update(request, owner, request_id, update_scope)
         if item is None:
             return HTMLResponse("<h3>更新状态不可用</h3>", status_code=503)
         continuation = raw_continuation or make_continuation(owner, request_id, token_id, update_scope)
@@ -2716,7 +2810,7 @@ def install_ui(
             return shortcut_waiting_response(request, continuation, update_scope)
         message = update_result_message(item)
         if not raw_continuation and "enqueue" in locals() and enqueue.get("coverage") == "superset":
-            message = f"已加入正在进行的全量更新；{message}"
+            message = f"已复用本轮查询；{message}"
         return shortcut_response(request, owner, update_scope, message)
 
     @app.get("/update_starred", response_class=HTMLResponse)

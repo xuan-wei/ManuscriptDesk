@@ -476,7 +476,7 @@
     detailButton('ack').hidden = !current.unread || current.is_hidden || c.hidden;
     detailButton('hide-member').textContent = current.is_hidden ? '恢复本次投稿' : '隐藏本次投稿';
     detailButton('hide-member').hidden = c.hidden;
-    detailButton('update').disabled = $('updateBtn').disabled;
+    detailButton('update').disabled = !member.journal_config_id;
     detailButton('organize').textContent = c.hidden ? '恢复显示' : c.journey_id ? '＋ 添加投稿' : '加入已有历程';
     detailButton('combine').textContent = c.journey_id ? '合并历程' : '新建历程';
     detailButton('combine').hidden = c.hidden;
@@ -764,7 +764,7 @@
       return;
     }
     const m = detail.open ? member : c.members.at(-1);
-    if (action === 'update' && !$('updateBtn').disabled) {
+    if (action === 'update') {
       if (m.journal_config_id) manualUpdate(m.journal_config_id, b);
       else notify('没有对应的期刊配置。');
     }

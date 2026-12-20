@@ -207,3 +207,40 @@ def test_parenthesis_is_not_necessarily_a_decision_date(raw, expected):
     assert record.decision_date == expected
     if expected:
         assert record.status == "Major Revision"
+
+
+@pytest.mark.parametrize(
+    "outcome,expected",
+    [
+        ("rejected", "provider_login_rejected"),
+        ("verification", "provider_login_verification"),
+        ("timeout", "provider_login_response_timeout"),
+        ("unavailable", "provider_login_page_unavailable"),
+    ],
+)
+def test_scholarone_login_outcome_and_wait_limit(monkeypatch, outcome, expected):
+    from selenium.common.exceptions import TimeoutException
+
+    from manuscript_desk.tracking_models import BrowserTimeoutError, ProviderUnavailableError
+
+    class Wait(ImmediateWait):
+        def __init__(self, driver, timeout):
+            assert timeout == 30
+            self.driver = driver
+
+        def until(self, condition):
+            if outcome == "unavailable":
+                raise TimeoutException()
+            if not self.driver.username.values:
+                return self.driver.username
+            if outcome == "timeout":
+                raise TimeoutException()
+            return condition(self.driver)
+
+    driver = FakeDriver()
+    driver.execute_script = lambda script: outcome
+    monkeypatch.setattr("manuscript_desk.scholarone_tracker.WebDriverWait", Wait)
+    error = {"timeout": BrowserTimeoutError, "unavailable": ProviderUnavailableError}.get(outcome, ProviderLoginError)
+    with pytest.raises(error) as exc:
+        tracker_with_driver(driver).login_to_journal("https://mc.manuscriptcentral.com/JOURNAL", "user", "secret")
+    assert exc.value.diagnostic_code == expected and "secret" not in str(exc.value)
