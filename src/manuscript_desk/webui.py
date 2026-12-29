@@ -40,9 +40,11 @@ from jinja2 import ChoiceLoader, FileSystemLoader
 
 from . import update_queue
 from .accounts import AccountService, InvitationConflict
+from .automation_summaries import STAGE_LABELS, safe_stage
+from .browser_engines import ENGINES, MAX_GAP, MAX_PARALLEL, PROVIDERS, validate_choice
 from .captcha import CaptchaService
 from .provider_origins import get_provider_origin, normalize_provider_url
-from .repository import Repository
+from .repository import Repository, journal_tags
 from .schema import assert_schema
 from .security import (
     csrf_token,
@@ -97,6 +99,10 @@ def normalize_shortcut_base_url(value: object) -> str:
     return urlunsplit((parsed.scheme.lower(), parsed.netloc, path, "", ""))
 
 
+def tag_choices(journals):
+    return sorted({tag for journal in journals for tag in journal["tags"]}, key=lambda tag: (tag.casefold(), tag))
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -109,6 +115,7 @@ _UPDATE_MESSAGES = {
     "browser_timeout": "期刊页面响应超时，请稍后重试。",
     "credentials_unavailable": "该期刊的登录凭据不可用，请检查期刊配置。",
     "provider_login_failed": "未能确认期刊登录，请查看运行日志。",
+    "provider_paused": "该轮因账号暂停未查询，可手动重试。",
     "provider_unavailable": "期刊系统当前不可用，请稍后重试。",
     "unsafe_provider_redirect": "期刊页面跳转到了不受信任的地址，本次更新已停止。",
     "empty_result_anomaly": "期刊返回了异常的空结果，原有稿件数据已保留。",
@@ -120,8 +127,13 @@ _UPDATE_MESSAGES = {
 
 _LOGIN_MESSAGES = {
     "provider_login_rejected": "期刊系统拒绝登录，请检查账号密码。",
-    "provider_login_verification": "需要人工验证或账号受限，请到期刊网站确认。",
+    "provider_login_verification": "登录遇到验证或访问限制，请到期刊网站确认。",
+    "provider_rate_limited": "期刊网站限制请求频率（HTTP 429），请稍后重试。",
+    "provider_entry_denied": "打开期刊入口时被拒绝（HTTP 403），未提交登录表单。",
+    "provider_login_denied": "登录过程中收到 HTTP 403，已停止尝试，请到期刊网站确认。",
+    "provider_access_denied": "期刊网站拒绝访问（HTTP 403），请到网站确认。",
     "provider_login_page_unavailable": "期刊登录页面暂时不可用。",
+    "provider_login_form_timeout": "等待或操作登录表单超时，未确认是否已提交。",
     "provider_login_response_timeout": "等待期刊登录结果超时。",
     "provider_author_dashboard_unavailable": "期刊作者工作台暂时不可用。",
 }
@@ -186,17 +198,31 @@ def _update_status_view(request_item: dict | None, last_db_update: str | None = 
         failures = summary.get("failures") or []
         if len(failures) == 1:
             message = _LOGIN_MESSAGES.get(failures[0].get("diagnostic_code"), message)
+            if stage := safe_stage(failures[0].get("failure_stage")):
+                message = f"{STAGE_LABELS[stage]}：{message}"
             if failures[0].get("retry_count") == 1:
                 message += "已自动重试 1 次。"
     elif result == "success":
         message = f"更新完成，找到 {int(summary.get('total_manuscripts') or 0)} 篇稿件。"
     elif result == "partial":
         message = "更新部分完成。"
+        failures = summary.get("failures") or []
+        if summary.get("attempted_journals") == 1 and failures and failures[0].get("primary_saved"):
+            failure = failures[0]
+            stage = safe_stage(failure.get("failure_stage"))
+            reason = _LOGIN_MESSAGES.get(failure.get("diagnostic_code"), _UPDATE_MESSAGES.get(error_code, "更新失败。"))
+            message = f"查询不完整，已保存主作者稿件 {failure['primary_saved']} 篇。{STAGE_LABELS.get(stage, '查询')}：{reason}"
+            if failure.get("retry_count") == 1:
+                message += "已自动重试 1 次。"
     elif result == "no_changes":
         message = "更新完成，未发现新的稿件数据。"
     else:
         message = "更新已结束。"
+    paused = int(summary.get("paused_journals") or 0)
+    if not active and paused and (result == "partial" or error_code != "provider_paused"):
+        message += f" 另有 {paused} 刊因同一账号暂停，本轮未查询。"
     return {
+        "paused_journals": paused,
         "active": active,
         "phase": phase,
         "outcome": result,
@@ -363,6 +389,7 @@ def install_ui(
         loaders.append(FileSystemLoader(str(legacy_template_dir)))
     templates.env.loader = ChoiceLoader(loaders)
     templates.env.globals["is_nav_active"] = _is_nav_active
+    templates.env.globals["engine_names"] = ENGINES
     templates.env.globals["app_name"] = "Manuscript Desk"
 
     # Static mounts. Overlay UI + automation assets; legacy /static kept for the
@@ -418,6 +445,8 @@ def install_ui(
             "current_user": user,
             "csrf_token": session_csrf(request, session),
         }
+        if not session["is_admin"] and "nav_changed_count" not in ctx:
+            context["nav_changed_count"] = repository.visible_changed_count(session["user_id"])
         context.update(ctx)
         return templates.TemplateResponse(template, context, status_code=status_code)
 
@@ -1263,6 +1292,10 @@ def install_ui(
         system_smtp = repository.get_system_smtp()
         return {
             "settings": settings,
+            "browser_policy": repository.browser_settings(),
+            "max_parallel": MAX_PARALLEL,
+            "max_gap": MAX_GAP,
+            "worker_limit": worker_ceiling(),
             "system_smtp": system_smtp,
             "system_smtp_health": repository.get_system_smtp_health(),
             "smtp_password_configured": bool(system_smtp and system_smtp.get("credential_ref")),
@@ -1275,6 +1308,64 @@ def install_ui(
         if error:
             return error
         return render("admin_settings.html", request, session, **admin_settings_context())
+
+    @app.post("/admin/settings/engines", response_class=HTMLResponse)
+    async def admin_engines(request: Request):
+        session, error = require_admin_page(request)
+        if error:
+            return error
+        form = await request.form()
+        if not form_csrf_ok(request, session, form):
+            return render(
+                "admin_settings.html",
+                request,
+                session,
+                status_code=403,
+                error="会话已过期，请重试。",
+                **admin_settings_context(),
+            )
+        try:
+            fields = {f"{key}_{field}" for key in PROVIDERS for field in ("engine", "parallel", "gap")} | {
+                "default_engine",
+                "csrf_token",
+            }
+            extended = {"system_total"} | {f"{key}_default_parallel" for key in PROVIDERS}
+            if set(form) not in (fields, fields | extended) or any(len(form.getlist(field)) != 1 for field in form):
+                raise ValueError("invalid form")
+            policies = {
+                key: dict(
+                    engine=form[f"{key}_engine"], parallel=int(form[f"{key}_parallel"]), gap=int(form[f"{key}_gap"])
+                )
+                for key in PROVIDERS
+            }
+            # Older open forms do not carry the new capacity fields.
+            if "system_total" in form:
+                total = int(form["system_total"])
+                if not 1 <= total <= worker_ceiling():
+                    raise ValueError("invalid system total")
+                for key in policies:
+                    policies[key]["default_parallel"] = int(form[f"{key}_default_parallel"])
+            else:
+                total = repository.browser_settings()["total"]
+            repository.set_browser_settings(session["user_id"], form["default_engine"], policies, total=total)
+        except (TypeError, ValueError):
+            return render(
+                "admin_settings.html",
+                request,
+                session,
+                status_code=400,
+                error="引擎或并发、间隔设置无效，未保存。",
+                **admin_settings_context(),
+            )
+        except PermissionError:
+            return HTMLResponse("需要管理员权限", status_code=403)
+        return render(
+            "admin_settings.html",
+            request,
+            session,
+            success="浏览器设置已保存，未开始的查询将使用新设置。",
+            **admin_settings_context(),
+        )
 
     @app.post("/admin/settings/email/send-code")
     async def admin_email_send_code(request: Request):
@@ -1545,14 +1636,19 @@ def install_ui(
             cards = [c for c in cards if c["unread_count"]]
         elif view in {"groups", "singles"}:
             cards = [c for c in cards if (c["kind"] == "journey") == (view == "groups")]
+        journals = repository.list_journal_configs_for_browser(owner)
         return render(
             "index.html",
             request,
             session,
             cards=cards,
             counts=counts,
+            nav_changed_count=(
+                repository.visible_changed_count(owner) if managing or view == "hidden" else counts["changed"]
+            ),
             managing=managing,
-            journal_configs=repository.list_journal_configs_for_browser(owner),
+            journal_configs=journals,
+            journal_tags=tag_choices(journals),
             workspace_view=view,
         )
 
@@ -1589,7 +1685,14 @@ def install_ui(
         if session["is_admin"]:
             return redirect("/admin/users")
         configs = repository.list_journal_configs_for_browser(session["user_id"])
-        return render("config.html", request, session, journal_configs=configs)
+        return render(
+            "config.html",
+            request,
+            session,
+            journal_configs=configs,
+            journal_tags=tag_choices(configs),
+            providers=repository.browser_settings()["providers"],
+        )
 
     @app.get("/updates", response_class=HTMLResponse)
     async def updates_page(request: Request):
@@ -1607,6 +1710,7 @@ def install_ui(
             request,
             session,
             journals=journals,
+            journal_tags=tag_choices(journals),
             working=working,
             starred=starred,
             enabled_count=sum(j["enabled"] for j in journals),
@@ -1657,6 +1761,17 @@ def install_ui(
         if detailed:
             items = [m for m in items if detailed.lower() in (m.get("detailed_status") or "").lower()]
         return {"success": True, "count": len(items), "manuscripts": items}
+
+    @app.get("/api/navigation/changes")
+    def navigation_changes(request: Request):
+        # Background checks must not extend the session's idle lifetime.
+        raw = request.cookies.get(SESSION_COOKIE, "")
+        session = repository.get_active_session(raw, touch=False) if raw else None
+        if not session:
+            return JSONResponse({"detail": "authentication required"}, status_code=401)
+        if session["is_admin"]:
+            return JSONResponse({"detail": "tenant required"}, status_code=403)
+        return {"count": repository.visible_changed_count(session["user_id"])}
 
     @app.get("/api/manuscript-cards")
     async def api_manuscript_cards(request: Request):
@@ -1914,7 +2029,13 @@ def install_ui(
         if error:
             return error
         data = await request.json()
+        if not isinstance(data, dict):
+            return JSONResponse({"detail": "期刊配置无效"}, status_code=400)
         provider = str(data.get("provider") or "scholarone")
+        try:
+            validate_choice(provider, data.get("browser_engine", ""))
+        except ValueError:
+            return JSONResponse({"detail": "投稿系统不支持所选引擎"}, status_code=400)
         try:
             journal_url = validate_provider_url(provider, str(data.get("journal_url") or ""))
         except ValueError:
@@ -1924,6 +2045,10 @@ def install_ui(
             return JSONResponse({"detail": "请配置登录密码"}, status_code=400)
         if secret_store is None:
             return JSONResponse({"detail": "密钥存储不可用"}, status_code=503)
+        try:
+            tags = journal_tags(data.get("tags", []))
+        except ValueError:
+            return JSONResponse({"detail": "每刊最多 20 个标签，每个标签为 1–32 个字符。"}, status_code=400)
         credential_ref = secret_store.write(str(session["user_id"]), "credentials", password)
         payload = {
             "journal_name": str(data.get("journal_name") or "").strip(),
@@ -1933,7 +2058,9 @@ def install_ui(
             "username": str(data.get("username") or "").strip(),
             "provider": provider,
             "site_key": get_provider_origin(provider).derive_site_key(journal_url),
+            **({"browser_engine": data["browser_engine"]} if "browser_engine" in data else {}),
             "credential_ref": credential_ref,
+            "tags": tags,
             "enabled": bool(data.get("enabled", True)),
         }
         try:
@@ -1949,7 +2076,13 @@ def install_ui(
             return error
         owner = session["user_id"]
         data = await request.json()
+        if not isinstance(data, dict):
+            return JSONResponse({"detail": "期刊配置无效"}, status_code=400)
         provider = str(data.get("provider") or "scholarone")
+        try:
+            validate_choice(provider, data.get("browser_engine", ""))
+        except ValueError:
+            return JSONResponse({"detail": "投稿系统不支持所选引擎"}, status_code=400)
         try:
             journal_url = validate_provider_url(provider, str(data.get("journal_url") or ""))
         except ValueError:
@@ -1962,9 +2095,19 @@ def install_ui(
             "username": str(data.get("username") or "").strip(),
             "provider": provider,
             "site_key": get_provider_origin(provider).derive_site_key(journal_url),
+            **({"browser_engine": data["browser_engine"]} if "browser_engine" in data else {}),
             "enabled": bool(data.get("enabled", True)),
         }
-        if not repository.update_journal_config(owner, config_id, payload):
+        if "tags" in data:
+            try:
+                payload["tags"] = journal_tags(data["tags"])
+            except ValueError:
+                return JSONResponse({"detail": "每刊最多 20 个标签，每个标签为 1–32 个字符。"}, status_code=400)
+        try:
+            updated = repository.update_journal_config(owner, config_id, payload)
+        except (ValueError, sqlite3.IntegrityError):
+            return JSONResponse({"detail": "请检查期刊名称和引擎设置"}, status_code=400)
+        if not updated:
             return JSONResponse({"detail": "期刊配置不存在"}, status_code=404)
         password = str(data.get("password") or "")
         if password:
@@ -2084,14 +2227,39 @@ def install_ui(
             payload=payload,
         )
         item = repository.get_run_request(owner, enqueue["request"]["id"])
-        response = queue_view(item)
+        response = queue_view(owner, item)
         response.update(created=enqueue["created"], added=enqueue["added"], reused=enqueue["reused"])
         return JSONResponse(response, status_code=202 if enqueue["added"] else 200)
 
-    def queue_view(item, last_update=None):
-        response = _update_status_view(item, last_update)
+    def worker_ceiling():
         tracking = getattr(getattr(app.state, "automation_runtime", None), "tracking", None)
-        response["max_workers"] = tracking.max_workers if tracking else _configured_max_workers(None)
+        return tracking.max_workers if tracking else _configured_max_workers(None)
+
+    @app.put("/api/update/limits")
+    async def update_limits(request: Request):
+        session, error = api_guard(request, write=True)
+        if error:
+            return error
+        if session["is_admin"]:
+            return JSONResponse({"detail": "请使用普通用户账号。"}, status_code=403)
+        owner = session["user_id"]
+        try:
+            repository.set_update_limits(owner, await request.json(), worker_ceiling())
+        except ValueError:
+            return JSONResponse({"detail": "并发数超出当前范围，请刷新后重试。"}, status_code=400)
+        return current_update_status(owner)
+
+    def queue_view(owner, item, last_update=None):
+        response = _update_status_view(item, last_update)
+        policy = repository.update_policy(owner, worker_ceiling())
+        rules = policy["providers"]
+        response["ceilings"] = policy["ceilings"]
+        response["defaults"] = policy["defaults"]
+        response["preferences"] = policy["preferences"]
+        response["provider_limits"] = {k: v["owner_parallel"] for k, v in rules.items()}
+        response["scholarone_gap"] = rules["scholarone"]["gap"]
+        response["providers"] = rules
+        response["max_workers"] = policy["max_workers"]
         now = datetime.now(timezone.utc)
         journals = []
         for row in (item or {}).get("queue", []):
@@ -2107,13 +2275,25 @@ def install_ui(
                 "manuscripts_found": row.get("manuscripts_found", 0),
                 "retry_count": row.get("retry_count", 0),
             }
+            if row.get("engine") in ("selenium", "playwright"):
+                entry["engine"] = row["engine"]
+            if state == "paused":
+                until = _parse_utc(row.get("paused_until"))
+                entry["paused_until"] = until.isoformat() if until else None
             if state == "failed":
                 entry["message"] = _LOGIN_MESSAGES.get(
                     row.get("diagnostic_code"),
                     _UPDATE_MESSAGES.get(row.get("error_code"), _UPDATE_MESSAGES["tracking_failed"]),
                 )
+                if stage := safe_stage(row.get("failure_stage")):
+                    entry["failure_stage"] = stage
+                    entry["message"] = f"{STAGE_LABELS[stage]}：{entry['message']}"
+                if row.get("primary_saved"):
+                    entry["primary_saved"] = row["primary_saved"]
+                    entry["message"] += f"已保存主作者稿件 {row['primary_saved']} 篇。"
             journals.append(entry)
         response["journals"] = journals
+        response["paused_journals"] = sum(j["state"] == "paused" for j in journals)
         response["running"] = sum(j["state"] == "running" for j in journals)
         response["queued"] = sum(j["state"] == "queued" for j in journals)
         if response["active"] and journals:
@@ -2144,7 +2324,7 @@ def install_ui(
                 "SELECT MAX(recorded_at) FROM manuscript_records WHERE owner_user_id=?", (owner,)
             ).fetchone()[0]
         latest = repository.get_run_request(owner, row["id"]) if row else None
-        return queue_view(latest, last_update)
+        return queue_view(owner, latest, last_update)
 
     def scheduler_state() -> dict:
         runtime = getattr(app.state, "automation_runtime", None)
@@ -2376,6 +2556,7 @@ def install_ui(
         owner = session["user_id"]
         return {
             "runs": repository.list_automation_runs(owner, limit=50, latest=latest),
+            "stage_labels": STAGE_LABELS,
             "update_active": bool(repository.active_update_request(owner)),
         }
 
@@ -2694,6 +2875,8 @@ def install_ui(
             return "标星稿件所在期刊未启用"
         if summary.get("reason") == "no_enabled_working_journals":
             return "进行中稿件所在期刊未启用"
+        if count("paused_journals"):
+            return f"已更新 {successful} 刊，失败 {failed} 刊，另有 {count('paused_journals')} 刊因账号暂停未查询"
         if status == "cancelled":
             return "更新未完成"
         if status == "failed" or result == "failed":

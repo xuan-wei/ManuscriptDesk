@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from '_macros.html' import icon %}
+{% from '_macros.html' import icon, tag_filter %}
 {% set title = '投稿历程管理' if managing else {'ongoing':'进行中','changed':'有新状态的稿件','starred':'标星稿件','hidden':'隐藏稿件'}.get(workspace_view,'全部稿件') %}
 {% block title %}{{ title }} · Manuscript Desk{% endblock %}
 {% block body_class %}page-manuscripts{% endblock %}
@@ -100,6 +100,10 @@
     <div class="desk-tools">
       <input type="search" id="titleFilter" placeholder="搜索标题或稿号" aria-label="搜索标题或稿号">
       <div class="filter-item"><label class="visually-hidden" for="journalFilter">期刊</label><select class="form-select" id="journalFilter"><option value="">所有期刊</option>{% for cfg in journal_configs %}<option value="{{ cfg.journal_name }}">{{ cfg.journal_name }}{% if cfg.short_name %} ({{ cfg.short_name }}){% endif %}</option>{% endfor %}</select></div>
+      {% if journal_tags %}
+      <div class="filter-item">{{ tag_filter(journal_tags) }}</div>
+      <script type="application/json" id="journalTagMap">{ {% for cfg in journal_configs %}"{{ cfg.id }}":{{ cfg.tags | tojson }}{{ ',' if not loop.last }}{% endfor %} }</script>
+      {% endif %}
       <div class="filter-item"><label class="visually-hidden" for="statusFilter">当前状态</label><select class="form-select" id="statusFilter"><option value="">所有状态</option><optgroup label="Accept"><option value="accept">Accept</option></optgroup><optgroup label="Revision"><option value="revision">所有 Revision</option><option value="minor">Minor Revision</option><option value="major">Major Revision</option></optgroup><optgroup label="Reject and Resubmit"><option value="reject_and_resubmit">Reject and Resubmit</option></optgroup><optgroup label="Reject"><option value="reject">所有 Reject</option><option value="reject-only">Reject（排除 Resubmit）</option><option value="desk">Desk Reject</option><option value="transferred">Submission Transferred</option></optgroup><optgroup label="Draft"><option value="draft">Draft</option></optgroup><optgroup label="Under Review"><option value="under_review">所有 Under Review</option><option value="awaiting">Awaiting</option><option value="review">Under Review</option><option value="other">其他审稿状态</option></optgroup></select></div>
       <select id="sort" aria-label="排序字段"></select><button class="control" id="direction" title="反转排序" aria-label="反转排序">↓</button>
       <button class="control" id="advancedFilterToggle" aria-controls="advancedFilters" aria-expanded="false">更多筛选 <span id="advancedFilterCount" hidden></span></button>
@@ -141,7 +145,18 @@
       {% set m=card.representative %}
       <tr class="manuscript-card" data-index="{{ loop.index0 }}" data-manuscript-id="{{ m.manuscript_id }}" data-original-id="{{ m.original_id }}" data-status-changed="{{ 'true' if card.unread_count and not card.hidden else 'false' }}">
         <td class="pick"><input type="checkbox" aria-label="选择 {{ m.title or m.manuscript_id }}"></td>
-        <td data-col="star"><button data-do="star" aria-pressed="{{ 'true' if card.starred_count else 'false' }}" title="{{ '管理各次投稿的标星' if card.journey_id else '切换标星' }}">{{ icon('star') }}</button></td>
+        {% set star_members = card.members | rejectattr('is_hidden') | list or card.members %}
+        {% set starred = star_members | selectattr('starred') | list %}
+        {% set star_targets = starred or star_members[-1:] %}
+        {% if starred %}
+          {% set star_label = '取消这 ' ~ starred|length ~ ' 次投稿的标星' if starred|length > 1 else '取消标星' %}
+        {% else %}
+          {% set star_label = '标星最近一次可见投稿' if card.journey_id and not star_targets[0].is_hidden else '标星' %}
+        {% endif %}
+        <td data-col="star" title="{{ star_label }}">
+          <button type="button" data-do="star" aria-pressed="{{ 'true' if starred else 'false' }}" aria-label="{{ star_label }}：{{ m.title or m.manuscript_id }}"
+                  data-star-ids='{{ star_targets | map(attribute="original_id") | list | tojson }}'>{{ icon('star') }}</button>
+        </td>
         <td data-col="journal" title="{{ m.journal }}">{{ m.short_name or m.journal or '—' }}</td>
         <td data-col="title"><div class="paper-name">
           {% if card.unread_count and not card.hidden %}<button data-do="unread" class="is-new" title="查看未确认的变化">NEW</button>{% endif %}
@@ -337,7 +352,7 @@
                     showStatusBar('failure', s.message || '稿件数据更新失败，请稍后重试。', s.last_db_update, requestId);
                 } else if (s.outcome === 'partial') {
                     showStatusBar('failure',
-                        `更新部分完成：成功 ${s.successful_journals || 0} 个期刊，失败 ${s.failed_journals || 0} 个期刊。`,
+                        `更新部分完成：成功 ${s.successful_journals || 0} 个期刊，失败 ${s.failed_journals || 0} 个期刊。` + (s.paused_journals ? `另有 ${s.paused_journals} 刊暂停未查询。` : ''),
                         s.last_db_update, requestId);
                 } else if (watchedTerminal) {
                     showStatusBar('success', s.message || '更新已完成。', s.last_db_update, requestId);
@@ -549,6 +564,6 @@
             return h;
         }
 </script>
-<script src="/static/ui/manuscripts.js?v=dates1" defer></script>
-<script src="/static/ui/desk.js?v=dates1" defer></script>
+<script src="/static/ui/manuscripts.js?v=tags1" defer></script>
+<script src="/static/ui/desk.js?v=star2" defer></script>
 {% endblock %}

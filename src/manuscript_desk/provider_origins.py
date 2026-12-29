@@ -4,7 +4,7 @@ import ipaddress
 from dataclasses import dataclass
 from urllib.parse import urlsplit, urlunsplit
 
-from .tracking_models import SafeTrackingError, TrackingErrorCode
+from .tracking_models import ProviderLoginError, SafeTrackingError, TrackingDiagnosticCode, TrackingErrorCode
 
 
 class ProviderValidationError(ValueError):
@@ -108,8 +108,37 @@ class SafeProviderNavigation:
         self.driver.get(self.validate(value))
         self.validate()
 
+    def check_response(self, *, entry=False) -> None:
+        # Only use the current document's navigation status; no extra HTTP probes.
+        self.validate()
+        status = self.driver.execute_script("return performance.getEntriesByType('navigation')[0]?.responseStatus")
+        if status == 401:
+            raise ProviderLoginError(TrackingDiagnosticCode.PROVIDER_LOGIN_REJECTED)
+        if status == 403:
+            raise ProviderLoginError(
+                TrackingDiagnosticCode.PROVIDER_ENTRY_DENIED if entry else TrackingDiagnosticCode.PROVIDER_LOGIN_DENIED
+            )
+        if status == 429:
+            raise ProviderLoginError(TrackingDiagnosticCode.PROVIDER_RATE_LIMITED)
+
     def open_link(self, value: str) -> None:
         self.open(value)
 
-    def before_credentials(self) -> None:
+    def before_credentials(self, *elements) -> None:
         self.validate()
+        if not elements:
+            return
+        # current_url is the top-level URL even when WebDriver is in an iframe.
+        # Inspect the active document and the actual submitter before any fill.
+        targets = self.driver.execute_script(
+            """return [location.href, ...Array.from(arguments, el =>
+            el.hasAttribute('formaction') ? el.formAction : el.form?.action || null)]""",
+            *elements,
+        )
+        if not isinstance(targets, list) or len(targets) != len(elements) + 1 or not targets[0]:
+            raise UnsafeNavigationError()
+        for url in targets:
+            if url is not None:
+                if not isinstance(url, str) or not url:
+                    raise UnsafeNavigationError()
+                self.validate(url)

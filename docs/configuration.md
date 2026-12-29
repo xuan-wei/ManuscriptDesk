@@ -50,17 +50,37 @@ WEB_CONCURRENCY=1
 
 当前调度器和自动化队列 Worker 嵌入 Web 进程。Schema fencing 能提高任务领取正确性，但并不意味着系统支持多 Web Worker 或多个生产调度器。
 
-`MANUSCRIPT_DESK_MAX_BROWSER_WORKERS` 单独控制整个服务可同时查询的期刊数，所有账号共享，默认 `2`，范围 `1`–`10`。要调整上限，在部署目录的私有 `production.env` 中设置，例如：
+### 混合引擎
+
+| 投稿系统 | 初始引擎 | 默认 / 最大并发 | 间隔 |
+|---|---|---:|---:|
+| ScholarOne | Selenium | 3 / 6 | 4 秒 |
+| Editorial Manager | Playwright | 3 / 6 | 0 秒 |
+
+管理员在「系统设置 → 浏览器引擎」保存全局默认和各投稿系统规则。普通用户可在「期刊配置」按刊覆盖，留空跟随默认。优先级：单刊 > 投稿系统 > 全局。环境变量 `MANUSCRIPT_DESK_BROWSER_ENGINE` 只提供未保存时的全局默认值，不会强制所有期刊使用同一引擎。只实现一种引擎的平台只能用该引擎。
+
+普通用户在「期刊更新 → 并发设置」可在管理员上限内调整本账号的总并发和各平台并发。总并发是两个平台共享的名额，不是各平台分别拥有的名额。选择「跟随系统」或「恢复默认」可取消个人限制。偏好按账号保存，适用于手动更新、定时任务、快捷指令和失败重试；保存后尚未派发的期刊按新值排队，正在查询及其自动重试不中断。个人设置不更改平台的全局启动间隔。
+
+管理员可在网页调整系统总并发（1–12，不超过部署限制）、各平台最大并发（1–6）、账号默认并发（不超过平台上限）和间隔（0–60 秒）。平台最大并发为 1 时，间隔从上一刊结束算起；大于 1 时，按启动时间错开。所有用户共享系统与平台名额。总并发选「自动」时按平台配置合计：默认 3+3，两个平台各选 6 后可至 12。仅选总并发 12 不会改变平台设置。
+
+`MANUSCRIPT_DESK_MAX_BROWSER_WORKERS` 是混合引擎进程的硬上限，最大 12。新部署脚本设为 12；未设置时兼容旧环境，默认引擎为 Playwright 时为 6，Selenium 时为 2。Playwright 池最多 6 个独立上下文（2 × 3），空闲 120 秒释放。其余名额可供 Selenium 使用。全部期刊使用 Playwright 时不超过 6 刊。启动时锁定引擎，重试不切换引擎。建议按实际内存和临时空间做离线压测后再提高上限。
+
+扩展平台：在 `provider_origins.py` 注册受信 HTTPS 域，在 `browser_engines.py` 的 `PROVIDERS` 注册已实现的适配器和默认规则。Selenium 适配器实现 `fetch` 和 `close`，Playwright 适配器在池的事件循环内异步 `fetch`。不得从网页配置可执行代码或跳过来源检查。上线前补充该平台的登录、解析、状态分类和异常测试。
+
+如需开放 12 路混合并发，在部署目录的私有 `production.env` 中设置：
 
 ```text
-MANUSCRIPT_DESK_MAX_BROWSER_WORKERS=4
+MANUSCRIPT_DESK_BROWSER_ENGINE=playwright
+MANUSCRIPT_DESK_MAX_BROWSER_WORKERS=12
 ```
 
 等活动任务结束后，在部署目录运行 `docker compose up -d --no-deps manuscript-desk`，再到「期刊更新」核对并行上限。提高上限前请检查 CPU、内存、`/dev/shm`、`/tmp` 可用空间和投稿平台限制。不要通过增加 `WEB_CONCURRENCY` 提高查询并发。
 
+若要统一使用某种引擎，请在网页设置各平台默认值，并核对单刊覆盖。只有修改部署环境变量才需要重建容器。
+
 ## Chromium 配置
 
-标准 Docker 镜像已经包含 Chromium 和 ChromeDriver。部署环境可显式设置：
+标准 Docker 镜像包含系统 Chromium，Playwright 直接使用该可执行文件，不在运行时下载浏览器。Selenium 使用与 Chromium 匹配的 ChromeDriver。部署环境可显式设置：
 
 ```text
 MANUSCRIPT_DESK_CHROMIUM=/usr/bin/chromium
@@ -70,7 +90,7 @@ XDG_CONFIG_HOME=/tmp/manuscript-desk-config
 XDG_CACHE_HOME=/tmp/manuscript-desk-cache
 ```
 
-应用会为每次浏览器会话在 `/tmp` 创建隔离且可写的 profile，并在退出后清理。不要为了修复浏览器启动而关闭只读根文件系统、启用 privileged 模式或增加宽泛的宿主机可写挂载。
+应用为每个浏览器实例使用临时目录并在退出时清理。Playwright 上下文隔离 Cookie 和站点存储，但不提供进程级隔离。不要为了修复浏览器启动而关闭只读根文件系统、启用 privileged 模式或增加宽泛的宿主机可写挂载。
 
 ## SMTP 配置
 

@@ -61,9 +61,14 @@
     no_enabled_journals: '没有启用的期刊',
   };
   const diagnosticLabels = {
-    provider_login_verification: '登录需人工验证或账号受限，请到期刊网站确认',
+    provider_login_verification: '登录遇到验证或访问限制，请到期刊网站确认',
+    provider_entry_denied: '打开期刊入口时被拒绝（HTTP 403），未提交登录表单',
+    provider_login_denied: '登录过程中收到 HTTP 403，已停止尝试，请到期刊网站确认',
+    provider_access_denied: '期刊网站拒绝访问（HTTP 403）',
+    provider_rate_limited: '期刊网站限制请求频率（HTTP 429）',
     provider_login_rejected: '期刊系统拒绝登录，请检查账号密码',
-    provider_login_response_timeout: '登录后页面响应超时',
+    provider_login_form_timeout: '等待或操作登录表单超时，未确认是否已提交',
+    provider_login_response_timeout: '未能在规定时间内确认登录结果',
     provider_login_page_unavailable: '登录页面暂时不可用',
     provider_author_dashboard_unavailable: '作者工作台暂时不可用',
     provider_author_menu_changed: '作者菜单结构发生变化',
@@ -86,12 +91,15 @@
     return code || '更新失败';
   }
 
+  let stageLabels = {};
   function failureLines(summary) {
     const failures = Array.isArray(summary.failures) ? summary.failures : [];
     return failures.map((item) => {
       const name = item.journal_name || '未命名期刊';
       const retry = Number.isInteger(item.retry_count) ? ` · 自动重试 ${item.retry_count} 次` : '';
-      return `${name} — ${failureReason(item)}${retry}`;
+      const stage = stageLabels[item.failure_stage];
+      const saved = item.primary_saved ? `查询不完整，已保存主作者稿件 ${item.primary_saved} 篇。` : '';
+      return `${name} — ${saved}${stage ? stage + '：' : ''}${failureReason(item)}${retry}`;
     });
   }
 
@@ -122,6 +130,7 @@
     const summary = run.summary || {};
     if (run.status === 'running') return '任务执行中';
     if (summary.reason === 'no_enabled_failed_journals') return '原失败期刊已停用或移除，未发起查询';
+    if (summary.paused_journals && !summary.attempted_journals) return '账号暂停，本轮未查询';
     if (summary.message_code === 'historical_summary_unavailable') return '历史记录仅保留通用结果';
     if (run.kind === 'email') {
       if (summary.result === 'no_changes') return '没有需要发送的新变化';
@@ -176,17 +185,31 @@
     if (duration) metaParts.push(`耗时 ${duration}`);
     if (summary.automatic_retries && (summary.recovered_journals || summary.failed_journals > 1))
       metaParts.push(`自动重试 ${summary.automatic_retries} 次，恢复 ${summary.recovered_journals || 0} 刊`);
+    if (summary.paused_journals) metaParts.push(`同账号暂停 ${summary.paused_journals} 刊，未发起查询`);
     if (summary.skipped_disabled_journals) metaParts.push(`已跳过 ${summary.skipped_disabled_journals} 刊`);
     const metaHtml = metaParts.length ? `<div class="run-meta">${esc(metaParts.join(' · '))}</div>` : '';
     const lines = failureLines(summary);
     const detailHtml = lines.length
       ? `<ul class="run-failures">${lines.map((line) => `<li>${esc(line)}</li>`).join('')}</ul>`
       : '';
+    const timings = run.journal_timings || [];
+    const engines = timings.length
+      ? `<details class="run-engines"><summary>逐刊引擎与耗时（${timings.length}）</summary>${timings
+          .map(
+            (item) =>
+              `<div><span>${esc(item.name)}</span><span>${
+                item.engine === 'selenium' ? 'Selenium' : 'Playwright'
+              }</span><span>${Number(item.seconds).toFixed(1)} 秒</span><span>${
+                item.state === 'success' ? '成功' : '失败'
+              }</span></div>`,
+          )
+          .join('')}</details>`
+      : '';
     const count = run.retry_targets?.length || 0;
     const retry = count
-      ? `<button class="retry" data-retry="${Number(run.run_id)}" ${
-          submitting ? 'disabled' : ''
-        }>重试失败期刊（${count}）</button>`
+      ? `<button class="retry" data-retry="${Number(run.run_id)}" ${submitting ? 'disabled' : ''}>${
+          summary.paused_journals ? '重试未完成期刊' : '重试失败期刊'
+        }（${count}）</button>`
       : '';
     const more = Number(summary.failed_journals || 0) - lines.length;
     const extra = more > 0 ? `<small>另有 ${more} 个失败期刊未列出</small>` : '';
@@ -196,7 +219,7 @@
       formatClock(run.started_at) || run.started_at,
     )}</td><td><span class="badge ${statusClass}">${esc(label)}</span></td><td class="run-summary"><span>${esc(
       summaryText(run),
-    )}</span>${metaHtml}${detailHtml}${extra}${retry}</td></tr>`;
+    )}</span>${metaHtml}${detailHtml}${extra}${engines}${retry}</td></tr>`;
   }
 
   function render() {
@@ -230,6 +253,7 @@
     loading = true;
     try {
       const data = await request('/api/automation/runs' + (latest ? '?latest=true' : ''));
+      stageLabels = data.stage_labels || {};
       runs = data.runs;
       busy = data.update_active;
       if (!busy && $('#run-notice').dataset.queued) {

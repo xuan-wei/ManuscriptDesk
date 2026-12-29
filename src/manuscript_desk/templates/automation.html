@@ -23,7 +23,7 @@
 
     <section class="panel">
       <div class="panel-heading"><div><h2>邮件通知</h2></div><button class="button" type="button" data-new-job="email">新增邮件任务</button></div>
-      <p class="notice">“仅新变化”会从创建任务时的当前状态建立基线；未读新状态不会重复发送。邮件中的“标记为已读”链接只处理邮件发送时仍未读且之后没有再次变化的状态。</p>
+      <p class="notice">“仅新变化”从创建任务时的状态开始比较。只发送尚未读且本任务未通知过的新状态；排版变化不发信。邮件中的“标记为已读”链接只处理邮件发送时仍未读且之后没有再次变化的状态。</p>
       <div id="email-jobs" class="job-list empty-state">正在加载…</div>
     </section>
 

@@ -8,10 +8,11 @@ from selenium.webdriver.support.ui import Select, WebDriverWait
 
 from .browser_factory import create_chrome_driver
 from .provider_origins import SafeProviderNavigation
+from .scholarone_tracker import LOGIN_RESULT_JS
 from .tracking_models import (
-    BrowserTimeoutError,
     ManuscriptSnapshot,
     ProviderContractError,
+    ProviderLoginError,
     ProviderUnavailableError,
     SafeTrackingError,
     TrackingDiagnosticCode,
@@ -89,11 +90,32 @@ class EditorialManagerTracker:
             return "coauthor"
         return "unknown"
 
+    def _check_login_documents(self, navigation):
+        # A denial can replace the wrapper or the sign-in iframe. Check both
+        # before treating a missing logout link as a transient timeout.
+        def inspect():
+            navigation.check_response(entry=self.stage != "login_response")
+            result = self.driver.execute_script(LOGIN_RESULT_JS)
+            if result == "rejected":
+                raise ProviderLoginError(TrackingDiagnosticCode.PROVIDER_LOGIN_REJECTED)
+            if result == "verification":
+                raise ProviderLoginError(TrackingDiagnosticCode.PROVIDER_LOGIN_VERIFICATION)
+
+        self.driver.switch_to.default_content()
+        inspect()
+        frames = self.driver.find_elements(By.CSS_SELECTOR, "iframe#content")
+        if frames:
+            self.driver.switch_to.frame(frames[0])
+            navigation.validate(self.driver.execute_script("return location.href"))
+            inspect()
+
     def login(self, journal_url: str, username: str, password: str) -> None:
+        self.stage = "login_page"
         stage = "open_landing"
         try:
             navigation = SafeProviderNavigation(self.driver, "editorial_manager")
             navigation.open(journal_url)
+            navigation.check_response(entry=True)
             stage = "find_login_link"
             login_link = self.wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, "a#Login")))
             href = login_link.get_attribute("href") or ""
@@ -105,10 +127,12 @@ class EditorialManagerTracker:
                 navigation.validate()
 
             self.driver.switch_to.default_content()
+            self.stage = "login_form"
             stage = "switch_login_frame"
             frame = self.wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, "iframe#content")))
             self.driver.switch_to.frame(frame)
 
+            navigation.check_response(entry=True)
             stage = "find_traditional_login"
             details = self.wait.until(
                 EC.presence_of_element_located((By.CSS_SELECTOR, "details#traditionalLoginCollapsible"))
@@ -119,17 +143,22 @@ class EditorialManagerTracker:
             stage = "fill_login_form"
             username_field = self.wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, "#username")))
             password_field = self.wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, "#passwordTextbox")))
-            navigation.before_credentials()
+            submit = self.driver.find_element(By.CSS_SELECTOR, "input[name='authorLogin']")
+            navigation.before_credentials(username_field, password_field, submit)
             username_field.clear()
             username_field.send_keys(username)
+            navigation.before_credentials(password_field, submit)
             password_field.clear()
             password_field.send_keys(password)
+            self.stage = "login_response"
             stage = "submit_author_login"
-            self.driver.find_element(By.CSS_SELECTOR, "input[name='authorLogin']").click()
+            navigation.before_credentials(submit)
+            submit.click()
 
             stage = "wait_post_login_wrapper"
             self.driver.switch_to.default_content()
             self.wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, "a#logoutLink")))
+            self.stage = "author_dashboard"
             stage = "switch_author_frame"
             frame = self.wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, "iframe#content")))
             self.driver.switch_to.frame(frame)
@@ -149,8 +178,24 @@ class EditorialManagerTracker:
                 stage,
                 type(exc).__name__,
             )
-            if isinstance(exc, TimeoutException):
-                raise BrowserTimeoutError(TrackingDiagnosticCode.PROVIDER_LOGIN_RESPONSE_TIMEOUT) from exc
+            if isinstance(exc, TimeoutException) and self.driver.current_url not in (
+                "",
+                "about:blank",
+                "chrome-error://chromewebdata/",
+            ):
+                self._check_login_documents(navigation)
+            if stage in {
+                "submit_author_login",
+                "wait_post_login_wrapper",
+                "switch_author_frame",
+                "confirm_author_menu",
+            }:
+                code = (
+                    TrackingDiagnosticCode.PROVIDER_LOGIN_RESPONSE_TIMEOUT
+                    if isinstance(exc, TimeoutException)
+                    else None
+                )
+                raise ProviderLoginError(code) from exc
             raise ProviderUnavailableError(TrackingDiagnosticCode.PROVIDER_LOGIN_PAGE_UNAVAILABLE) from exc
 
     def _return_to_author_menu(self) -> None:
@@ -276,6 +321,7 @@ class EditorialManagerTracker:
 
     def fetch(self, config: dict, credentials) -> list[dict]:
         self.login(config["journal_url"], credentials.username, credentials.password)
+        self.stage = ""
         collected = {}
         priority_by_id = {}
 

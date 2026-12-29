@@ -1,19 +1,30 @@
 import logging
 import os
+import random
 import sqlite3
+import threading
 import time
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 
+from .automation_summaries import safe_stage
+from .browser_engines import MAX_WORKERS, PROVIDERS, environment_engine, resolve_engine
 from .browser_factory import BrowserLaunchError
+from .browser_pool import BROWSERS, CONTEXTS, BrowserPool, PoolStopped
 from .credentials import resolve_tenant_credentials
+from .playwright_trackers import PooledTracker
+from .provider_pacing import ProviderPacing
 from .repository import Repository
 from .secrets_store import SecretStore
 from .tracking_models import (
+    BrowserTimeoutError,
     CredentialsUnavailableError,
     JournalTrackResult,
+    ProviderContractError,
     SafeTrackingError,
+    TrackingDiagnosticCode,
     TrackingErrorCode,
     is_browser_tab_crash,
     unique_manuscript_snapshots,
@@ -32,18 +43,6 @@ class TenantRunContext:
     def __post_init__(self):
         if self.owner_user_id <= 0 or self.requested_by_user_id != self.owner_user_id:
             raise PermissionError("tenant run context must be owner-scoped")
-
-
-def create_provider(provider: str, headless: bool):
-    if provider == "scholarone":
-        from .scholarone_tracker import ScholarOneTracker
-
-        return ScholarOneTracker(headless=headless)
-    if provider == "editorial_manager":
-        from .editorial_manager_tracker import EditorialManagerTracker
-
-        return EditorialManagerTracker(headless=headless)
-    raise ValueError(f"不支持的投稿系统: {provider}")
 
 
 def _safe_config(config: Mapping) -> dict:
@@ -78,6 +77,35 @@ def _tracking_diagnostic_code(exc: Exception) -> str:
     return ""
 
 
+_TEMPORARY_LOGIN_DIAGNOSTICS = {
+    TrackingDiagnosticCode.PROVIDER_LOGIN_PAGE_UNAVAILABLE.value,
+    TrackingDiagnosticCode.PROVIDER_LOGIN_FORM_TIMEOUT.value,
+    TrackingDiagnosticCode.PROVIDER_LOGIN_RESPONSE_TIMEOUT.value,
+}
+
+
+def _retryable_tracking_failure(exc: Exception, error_code: str) -> bool:
+    """Retry transient transport/login waits, never credential or access decisions."""
+    diagnostic = _tracking_diagnostic_code(exc)
+    if diagnostic in {
+        TrackingDiagnosticCode.PROVIDER_LOGIN_REJECTED.value,
+        TrackingDiagnosticCode.PROVIDER_LOGIN_VERIFICATION.value,
+        TrackingDiagnosticCode.PROVIDER_LOGIN_DENIED.value,
+        TrackingDiagnosticCode.PROVIDER_ACCESS_DENIED.value,
+        TrackingDiagnosticCode.PROVIDER_ENTRY_DENIED.value,
+        TrackingDiagnosticCode.PROVIDER_RATE_LIMITED.value,
+    }:
+        return False
+    if error_code in {
+        TrackingErrorCode.BROWSER_START_FAILED.value,
+        TrackingErrorCode.BROWSER_TAB_CRASHED.value,
+        TrackingErrorCode.BROWSER_TIMEOUT.value,
+        TrackingErrorCode.PROVIDER_UNAVAILABLE.value,
+    }:
+        return True
+    return error_code == TrackingErrorCode.PROVIDER_LOGIN_FAILED.value and diagnostic in _TEMPORARY_LOGIN_DIAGNOSTICS
+
+
 def _integrity_category(exc: sqlite3.IntegrityError) -> str:
     return {
         "SQLITE_CONSTRAINT_UNIQUE": "unique",
@@ -88,34 +116,68 @@ def _integrity_category(exc: sqlite3.IntegrityError) -> str:
     }.get(getattr(exc, "sqlite_errorname", None), "other_integrity")
 
 
-def _configured_max_workers(value: int | None) -> int:
+def _configured_max_workers(value: int | None, engine=None) -> int:
+    engine = engine or environment_engine()
+    # The executor serves both engines. Playwright has its own admission limit.
+    ceiling = MAX_WORKERS
+    default = 6 if engine == "playwright" else 2
     if value is None:
-        raw = os.environ.get("MANUSCRIPT_DESK_MAX_BROWSER_WORKERS", "2").strip()
         try:
-            value = int(raw)
+            value = int(os.getenv("MANUSCRIPT_DESK_MAX_BROWSER_WORKERS", str(default)))
         except ValueError:
-            value = 2
-    if isinstance(value, bool):
-        value = 2
-    return max(1, min(int(value), 10))
+            value = default
+    return max(1, min(default if isinstance(value, bool) else int(value), ceiling))
 
 
 class TrackingService:
-    """Orchestrates provider scrapers while keeping credentials and writes tenant-bound."""
+    """Owner-bound queries; the service, not individual trackers, owns the browser pool."""
 
     def __init__(
         self,
         repository: Repository,
         secret_store: SecretStore,
         max_workers: int | None = None,
-        provider_factory: Callable[[str, bool], object] = create_provider,
+        provider_factory: Callable[[str, bool], object] | None = None,
     ):
         self.repository = repository
         self.secret_store = secret_store
-        self.max_workers = _configured_max_workers(max_workers)
+        self._stop = threading.Event()
+        self.engine = "custom" if provider_factory is not None else environment_engine()
+        self.max_workers = _configured_max_workers(max_workers, self.engine)
+        # BrowserPool starts lazily. A Selenium default must not disable per-journal Playwright.
+        self.pool = self._new_pool()
         self.provider_factory = provider_factory
+        self.pacing = ProviderPacing(self._stop, self.max_workers)
+
+    def _new_pool(self):
+        return BrowserPool(min(self.max_workers, BROWSERS * CONTEXTS)) if self.engine != "custom" else None
+
+    def _provider(self, provider, engine, headless):
+        if self.provider_factory:
+            return self.provider_factory(provider, headless)
+        adapter = PROVIDERS[provider].adapters[engine]
+        if engine == "playwright":
+            return PooledTracker(self.pool, adapter, headless)
+        return adapter(headless=headless)
+
+    def close(self):
+        self._stop.set()
+        if self.pool:
+            self.pool.close()
+
+    def restart(self):
+        if self._stop.is_set():
+            self.pool = self._new_pool()
+            self._stop.clear()
 
     def _track_one(self, context: TenantRunContext, config: Mapping, headless: bool) -> dict:
+        provider = config.get("provider") or "scholarone"
+        with self.pacing.slot(context.owner_user_id, provider, config["rule"], config["effective_engine"]):
+            result = self._attempt_journal(context, config, headless)
+            result["engine"] = config["effective_engine"]
+            return result
+
+    def _attempt_journal(self, context, config, headless):
         started = time.monotonic()
         safe = _safe_config(config)
         provider = safe.get("provider") or "scholarone"
@@ -124,17 +186,18 @@ class TrackingService:
         except Exception as exc:
             return self._failed_result(context, safe, provider, CredentialsUnavailableError(), started)
 
-        retryable_codes = {
-            TrackingErrorCode.BROWSER_START_FAILED.value,
-            TrackingErrorCode.BROWSER_TAB_CRASHED.value,
-            TrackingErrorCode.BROWSER_TIMEOUT.value,
-            TrackingErrorCode.PROVIDER_UNAVAILABLE.value,
-        }
+        primary = []
         for attempt in range(2):
+            if self._stop.is_set():
+                raise PoolStopped()
+            if attempt and self.engine != "custom":
+                delay = random.uniform(3, 5) if provider == "scholarone" else random.uniform(5, 10)
+                if self._stop.wait(delay):
+                    raise PoolStopped()
             tracker = None
             try:
-                tracker = self.provider_factory(provider, headless)
-                manuscripts = unique_manuscript_snapshots(tracker.fetch(safe, credentials))
+                tracker = self._provider(provider, config["effective_engine"], headless)
+                manuscripts = unique_manuscript_snapshots(tracker.fetch(safe, credentials), provider=provider)
                 return JournalTrackResult(
                     safe.get("journal_name") or "",
                     provider,
@@ -145,18 +208,32 @@ class TrackingService:
                     retry_count=attempt,
                     elapsed_seconds=time.monotonic() - started,
                 ).to_dict()
+            except PoolStopped:
+                raise
             except Exception as exc:
                 error_code = _tracking_error_code(exc)
-                if error_code in retryable_codes and attempt == 0:
+                stage = safe_stage(getattr(tracker, "stage", None))
+                if (
+                    provider == "scholarone"
+                    and stage in ("coauthor_switch", "coauthor_list")
+                    and isinstance(exc, (BrowserTimeoutError, ProviderContractError))
+                ):
+                    # Keep only confirmed primary observations, never a partial coauthor table.
+                    primary = getattr(tracker, "primary_snapshots", []) or primary
+                if attempt == 0 and _retryable_tracking_failure(exc, error_code):
                     logger.warning(
-                        "tenant %s journal %s attempt %s failed with %s; retrying with a fresh session",
+                        "tenant %s journal %s attempt %s failed with %s stage=%s; retrying with a fresh session",
                         context.owner_user_id,
                         safe.get("id"),
                         attempt + 1,
                         error_code,
+                        stage or "unknown",
                     )
                     continue
-                return self._failed_result(context, safe, provider, exc, started, attempt)
+                result = self._failed_result(context, safe, provider, exc, started, attempt, stage)
+                if primary and error_code not in ("unsafe_provider_redirect", "provider_login_failed"):
+                    result.update(outcome="primary_only", manuscripts=primary, manuscripts_found=len(primary))
+                return result
             finally:
                 if tracker:
                     try:
@@ -167,17 +244,24 @@ class TrackingService:
 
     @staticmethod
     def _failed_result(
-        context: TenantRunContext, safe: Mapping, provider: str, exc: Exception, started: float, retry_count: int = 0
+        context: TenantRunContext,
+        safe: Mapping,
+        provider: str,
+        exc: Exception,
+        started: float,
+        retry_count: int = 0,
+        stage: str = "",
     ) -> dict:
         error_code = _tracking_error_code(exc)
         logger.error(
-            "tenant %s journal %s tracking failed: type=%s code=%s",
+            "tenant %s journal %s tracking failed: type=%s code=%s stage=%s",
             context.owner_user_id,
             safe.get("id"),
             type(exc).__name__,
             error_code,
+            stage or "unknown",
         )
-        return JournalTrackResult(
+        result = JournalTrackResult(
             safe.get("journal_name") or "",
             provider,
             safe.get("id"),
@@ -187,10 +271,13 @@ class TrackingService:
             retry_count=retry_count,
             elapsed_seconds=time.monotonic() - started,
         ).to_dict()
+        if stage:
+            result["failure_stage"] = stage
+        return result
 
     def _persist(self, context: TenantRunContext, config: Mapping, result: Mapping) -> None:
         config_id = int(config["id"])
-        if result.get("success"):
+        if result.get("success") or result.get("outcome") == "primary_only":
             manuscripts = list(result.get("manuscripts", []))
             outcome = str(result.get("outcome") or ("complete" if manuscripts else "anomalous_empty"))
         else:
@@ -206,6 +293,45 @@ class TrackingService:
                 "error_code": result.get("error_code") or ("tracking_failed" if not result.get("success") else ""),
             },
         )
+
+    def _batch_results(self, executor, context, configs, headless):
+        # Do not fill the executor with workers waiting behind the same provider.
+        pending = {}
+        while configs or pending:
+            policy = self.repository.update_policy(context.owner_user_id, self.max_workers)
+            counts = Counter(c["provider"] for c in pending.values())
+            engines = Counter(c["effective_engine"] for c in pending.values())
+            for config in configs.copy():
+                if len(pending) >= policy["max_workers"]:
+                    break
+                name = config["provider"]
+                rule = policy["providers"][name]
+                engine = resolve_engine(config, policy)
+                if not self.pacing.available(
+                    context.owner_user_id,
+                    name,
+                    rule,
+                    counts[name],
+                    len(pending),
+                    counts[name],
+                    engine,
+                    engines[engine],
+                    len(pending),
+                ):
+                    continue
+                configs.remove(config)
+                target = dict(config, rule=rule, effective_engine=engine)
+                pending[executor.submit(self._track_one, context, target, headless)] = target
+                self.pacing.dispatched(name)
+                counts[name] += 1
+                engines[engine] += 1
+            if not pending:
+                if self._stop.wait(0.1):
+                    raise PoolStopped()
+                continue
+            done, _ = wait(pending, timeout=0.4, return_when=FIRST_COMPLETED)
+            for future in done:
+                yield pending.pop(future), future.result()
 
     def track_journals(
         self, context: TenantRunContext, journal_configs: Sequence[Mapping] | None = None, headless: bool = True
@@ -233,12 +359,8 @@ class TrackingService:
             }
         results = []
         with ThreadPoolExecutor(max_workers=min(self.max_workers, len(configs))) as executor:
-            futures = {
-                executor.submit(self._track_one, context, owned[c["id"]], headless): owned[c["id"]] for c in configs
-            }
-            for future in as_completed(futures):
-                result = future.result()
-                config = futures[future]
+            targets = [owned[c["id"]] for c in configs]
+            for config, result in self._batch_results(executor, context, targets, headless):
                 try:
                     self._persist(context, config, result)
                 except (sqlite3.IntegrityError, LookupError) as exc:
@@ -272,7 +394,7 @@ class TrackingService:
         attempted = len(results)
         failed = attempted - successful
         total_manuscripts = sum(len(result.get("manuscripts", [])) for result in results)
-        if successful == 0:
+        if successful == 0 and not total_manuscripts:
             outcome = "failed"
         elif failed:
             outcome = "partial"

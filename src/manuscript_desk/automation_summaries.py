@@ -29,6 +29,7 @@ _ERROR_CODES = {
     "no_enabled_journals",
     "personal_smtp_unavailable",
     "persistence_conflict",
+    "provider_paused",
     "provider_login_failed",
     "provider_unavailable",
     "system_smtp_unavailable",
@@ -38,8 +39,13 @@ _ERROR_CODES = {
 # Fixed, non-sensitive troubleshooting categories. Kept as a separate allowlist so
 # only known-safe diagnostic labels — never raw provider text — reach the browser.
 _DIAGNOSTIC_CODES = {
+    "provider_access_denied",
+    "provider_entry_denied",
+    "provider_login_denied",
+    "provider_rate_limited",
     "provider_login_verification",
     "provider_login_rejected",
+    "provider_login_form_timeout",
     "provider_login_response_timeout",
     "provider_login_page_unavailable",
     "provider_author_dashboard_unavailable",
@@ -57,6 +63,7 @@ _COUNT_FIELDS = (
     "successful_journals",
     "failed_journals",
     "requested_journals",
+    "paused_journals",
     "skipped_disabled_journals",
     "item_count",
     "new_status_count",
@@ -81,6 +88,25 @@ def _safe_result(value: object, status: str) -> str:
 def _safe_error(value: object) -> str | None:
     candidate = str(value or "").strip().casefold()
     return candidate if candidate in _ERROR_CODES else None
+
+
+# Only controlled identifiers may cross the tracker / log / UI boundary.
+STAGE_LABELS = {
+    "login_page": "打开登录页",
+    "login_form": "填写登录表单",
+    "login_response": "确认登录结果",
+    "author_dashboard": "进入作者工作台",
+    "primary_list": "读取主作者列表",
+    "submitted_switch": "切换到已投稿列表",
+    "decisions_switch": "切换到已有决定列表",
+    "coauthor_switch": "切换到共同作者列表",
+    "coauthor_list": "读取共同作者列表",
+    "finalize": "整理稿件记录",
+}
+
+
+def safe_stage(value: object) -> str:
+    return value if isinstance(value, str) and value in STAGE_LABELS else ""
 
 
 def _safe_diagnostic(value: object) -> str | None:
@@ -190,6 +216,10 @@ def project_automation_summary(
             diagnostic = _safe_diagnostic(entry.get("diagnostic_code"))
             if diagnostic:
                 failure["diagnostic_code"] = diagnostic
+            if stage := safe_stage(entry.get("failure_stage")):
+                failure["failure_stage"] = stage
+            if saved := _safe_count(entry.get("primary_saved")):
+                failure["primary_saved"] = saved
             if name:
                 failure["journal_name"] = str(name).strip()[:MAX_JOURNAL_NAME_LENGTH]
             failures.append(failure)

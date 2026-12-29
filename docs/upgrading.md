@@ -33,9 +33,21 @@ curl --fail http://127.0.0.1:8008/api/health
 - 系统与个人 SMTP 状态；
 - 数据库 `integrity_check` 和外键检查。
 
+## Schema v13 说明
+
+v13 为期刊配置增加 `tags_json`，旧期刊默认为无标签。升级前排空队列，备份数据库及 SecretStore，并在隔离副本验证。升级后检查 `/api/health` 返回 `schema: 13`。并发策略使用原有配置，升级不会自行提高已保存的平台上限。回滚到 v12 时恢复升级前的配对备份。
+
+## Schema v12 说明（历史版本）
+
+升级前请排空任务，备份数据库与配套 SecretStore，先在隔离副本上验证迁移。v12 在 `users` 中新增 `update_limits_json`，已有用户默认跟随系统，不改现有引擎、平台限额、间隔和凭据。升级后核对 `/api/health` 的 `schema` 为 12，并在「期刊更新」检查实际并发。旧版不能读取 v12 数据库，回滚需恢复升级前的配对备份。
+
+## Schema v11 说明（历史版本）
+
+首次启动会在一个事务内为 `app_settings` 增加浏览器策略、为 `journal_configs` 增加单刊引擎选择。旧期刊默认跟随平台（ScholarOne → Selenium、Editorial Manager → Playwright），不改凭据、稿件、计划和历史记录。升级前请排空队列并完成配对备份。升级后检查 `/api/health` 返回 schema 11，确认管理员和单刊两层设置；旧镜像不兼容 v11，回滚必须恢复配对备份。
+
 ## Schema v10 说明
 
-当前版本使用 Schema v10，并支持将受支持的 Schema v9 数据库向前迁移。
+Schema v10 支持从 v9 向前迁移。
 
 v9→v10 迁移在单个数据库事务中执行，并会：
 
@@ -48,7 +60,7 @@ v9→v10 迁移在单个数据库事务中执行，并会：
 
 ## Schema v9 说明
 
-当前版本使用 Schema v9，并支持将受支持的 Schema v8 数据库向前迁移。
+Schema v9 支持从 v8 向前迁移。
 
 v8→v9 迁移会：
 

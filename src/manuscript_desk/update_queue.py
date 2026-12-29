@@ -6,7 +6,7 @@ belong here. Credentials, manuscript data and provider text never enter the queu
 
 from datetime import datetime, timezone
 
-from .automation_summaries import _safe_diagnostic, _safe_error
+from .automation_summaries import _safe_diagnostic, _safe_error, safe_stage
 
 
 def target_ids(conn, owner, payload):
@@ -59,8 +59,12 @@ def complete(row, result, found):
         retry_count=int(result.get("retry_count") == 1),
     )
     if not ok:
+        if found and result.get("outcome") == "primary_only":
+            row["primary_saved"] = found
         row["error_code"] = _safe_error(result.get("error_code")) or "tracking_failed"
         row["diagnostic_code"] = _safe_diagnostic(result.get("diagnostic_code"))
+        if stage := safe_stage(result.get("failure_stage")):
+            row["failure_stage"] = stage
 
 
 def summarize(queue, scope):
@@ -68,8 +72,9 @@ def summarize(queue, scope):
     failed = [r for r in results if not r["success"]]
     successful = len(results) - len(failed)
     total = sum(r["manuscripts_found"] for r in results)
-    if failed:
-        outcome = "partial" if successful else "failed"
+    paused = [r for r in queue if r["state"] == "paused"]
+    if failed or paused:
+        outcome = "partial" if successful or total else "failed"
     else:
         outcome = "success" if total else "no_changes"
     summary = {
@@ -85,8 +90,13 @@ def summarize(queue, scope):
         "recovered_journals": sum(r["retry_count"] for r in results if r["success"]),
         "journal_results": results,
     }
+    if paused:
+        summary["paused_journals"] = len(paused)
+        summary["paused_results"] = paused
     if failed:
         summary["error"] = failed[0]["error_code"]
+    elif paused:
+        summary["error"] = "provider_paused"
     elif not results:
         summary["reason"] = {"journal": "no_enabled_journal", "all": "no_enabled_journals"}.get(
             scope, f"no_enabled_{scope}_journals"

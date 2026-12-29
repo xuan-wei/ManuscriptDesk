@@ -67,9 +67,11 @@ class SecretStore:
         relative = Path(reference)
         if relative.is_absolute() or ".." in relative.parts:
             raise ValueError("invalid secret reference")
-        target = (self.root / relative).resolve()
         root = self.root.resolve()
-        if root not in target.parents:
+        target = (root / relative).resolve()
+        # Do not follow a link to another account or secret category, even
+        # when its destination is still inside the SecretStore root.
+        if root not in target.parents or target != root / relative:
             raise ValueError("invalid secret reference")
         mode = target.stat().st_mode & 0o777
         if mode & 0o077:

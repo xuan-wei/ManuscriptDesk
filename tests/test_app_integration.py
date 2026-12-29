@@ -664,6 +664,49 @@ def test_hidden_and_journey_api_are_tenant_scoped(tmp_path):
     assert bob_client.get(f"/api/journeys/{journey['id']}").status_code == 404
 
 
+def test_navigation_badge_is_visible_card_scoped_and_does_not_renew_session(tmp_path):
+    repo, _, _, app = build(tmp_path)
+    owner = add_user(repo, "alice@example.test")
+    add_user(repo, "bob@example.test")
+    add_user(repo, "admin@example.test", admin=True)
+    journal = repo.create_journal_config(
+        owner, {"journal_name": "Journal", "journal_url": "https://example.test", "username": "a"}
+    )
+    for key in ("FIRST", "SECOND", "HIDDEN"):
+        repo.save_manuscript(owner, journal, {"original_id": key, "manuscript_id": key, "status": "Under Review"})
+    journey = repo.create_submission_journey(owner, ["FIRST", "SECOND"])
+    repo.set_hidden(owner, "HIDDEN", True)
+    endpoint = "/api/navigation/changes"
+    client = TestClient(app)
+    assert client.get(endpoint).status_code == 401
+    html_login(client, "alice@example.test")
+    for path in ("/updates", "/?view=hidden", "/journeys", "/runs/latest", "/profile"):
+        page = BeautifulSoup(client.get(path).text, "html.parser")
+        assert page.select_one('nav a[href="/?view=changed"] [data-nav-new-count]').text == "1"
+
+    def idle_times():
+        with repo.connection() as conn:
+            return tuple(conn.execute("SELECT last_seen_at,idle_expires_at FROM user_sessions").fetchone())
+
+    before = idle_times()
+    assert client.get(endpoint).json() == {"count": 1}
+    assert idle_times() == before
+    other = TestClient(app)
+    html_login(other, "bob@example.test")
+    assert other.get(endpoint, params={"owner_user_id": owner}).json() == {"count": 0}
+    admin = TestClient(app)
+    html_login(admin, "admin@example.test")
+    assert admin.get(endpoint).status_code == 403
+    assert "data-nav-new-count" not in admin.get("/admin/users").text
+    repo.set_submission_journey_hidden(owner, journey["id"], True)
+    assert client.get(endpoint).json() == {"count": 0}
+    assert BeautifulSoup(client.get("/journeys").text, "html.parser").select_one("[data-nav-new-count][hidden]")
+    repo.set_hidden(owner, "HIDDEN", False)
+    assert client.get(endpoint).json() == {"count": 1}
+    repo.acknowledge(owner, "HIDDEN")
+    assert client.get(endpoint).json() == {"count": 0}
+
+
 def test_changed_view_includes_only_visible_unacknowledged_cards(tmp_path):
     repo, _, _, app = build(tmp_path)
     owner = add_user(repo, "alice@example.test")
@@ -694,7 +737,10 @@ def test_changed_view_includes_only_visible_unacknowledged_cards(tmp_path):
     )
     assert BeautifulSoup(home.text, "html.parser").select_one("#newCount").parent["href"] == "/?view=changed"
     page = BeautifulSoup(client.get("/?view=changed").text, "html.parser")
-    assert page.select_one('nav [aria-current="page"]').text.strip() == "有新状态"
+    active = page.select_one('nav [aria-current="page"]')
+    assert active.select_one("span").text == "有新状态"
+    assert active.select_one("[data-nav-new-count]").text == "2"
+    assert page.select_one("[data-sidebar-open][data-has-changes]")
     assert {card["data-original-id"] for card in page.select(".manuscript-card")} == {"SINGLE", "LATE"}
     assert page.select_one('tr[data-original-id="LATE"] button[data-do="unread"]')
     grouped = next(c for c in json.loads(page.select_one("#deskData").string) if c["journey_id"])
@@ -706,6 +752,8 @@ def test_changed_view_includes_only_visible_unacknowledged_cards(tmp_path):
     empty = client.get("/?view=changed").text
     assert "没有待确认的新状态" in empty and "确认全部" not in empty
     assert BeautifulSoup(empty, "html.parser").select_one("#newCount").text == "0"
+    assert BeautifulSoup(empty, "html.parser").select_one("[data-nav-new-count][hidden]")
+    assert not BeautifulSoup(empty, "html.parser").select_one("[data-sidebar-open][data-has-changes]")
     assert 'data-original-id="SINGLE"' in client.get("/?view=all").text
 
 
@@ -1793,6 +1841,45 @@ def test_regroup_merge_move_undo_owner_and_conflict(tmp_path):
     assert not repo.list_submission_journeys(other)
 
 
+def test_row_star_targets_latest_visible_then_only_visible_stars(tmp_path):
+    repo, _, _, app = build(tmp_path)
+    owner = add_user(repo, "demo@example.test")
+    journal = repo.create_journal_config(
+        owner, {"journal_name": "Demo", "journal_url": "https://example.test", "username": "demo"}
+    )
+    ids = ["EARLY", "RECENT'&", "HIDDEN"]
+    for i, key in enumerate(ids, 1):
+        repo.save_manuscript(
+            owner,
+            journal,
+            dict(original_id=key, manuscript_id=key, submitted_date=f"2026-0{i}-01", status="Under Review"),
+        )
+    repo.create_submission_journey(owner, ids)
+    repo.set_hidden(owner, ids[-1], True)
+    repo.toggle_star(owner, ids[-1])
+    client = TestClient(app)
+    html_login(client, "demo@example.test")
+    headers = {"X-CSRF-Token": session_csrf(client)}
+
+    def click(pressed, expected):
+        page = BeautifulSoup(client.get("/?view=all").text, "html.parser")
+        button = page.select_one('td[data-col="star"] button[data-do="star"]')
+        assert button["aria-pressed"] == pressed
+        targets = json.loads(button["data-star-ids"])
+        assert targets == expected
+        action = "unstar" if pressed == "true" else "star"
+        assert client.post("/api/manuscript-batch", headers=headers, json={"action": action, "ids": targets}).is_success
+
+    click("false", ids[1:2])
+    assert repo.starred_ids(owner) == set(ids[1:])
+    repo.toggle_star(owner, ids[0])
+    click("true", ids[:2])
+    assert repo.starred_ids(owner) == {ids[-1]}
+    repo.toggle_star(owner, ids[0])
+    click("true", ids[:1])
+    assert repo.starred_ids(owner) == {ids[-1]}
+
+
 def test_batch_and_regroup_roll_back_on_failure(tmp_path):
     repo, _, _, app = build(tmp_path)
     owner = add_user(repo, "alice@example.test")
@@ -2036,7 +2123,8 @@ def test_selected_updates_overlap_and_public_queue(tmp_path):
     assert not repo.active_update_request(bob)
 
 
-def test_shortcut_joins_all_and_finishes_only_its_scope(tmp_path):
+@pytest.mark.parametrize("paused", [True, False])
+def test_shortcut_joins_all_and_finishes_only_its_scope(tmp_path, paused):
     repo, _, _, app = build(tmp_path, shortcut_wait_seconds=0.04, shortcut_poll_seconds=0.01)
     owner = add_user(repo, "alice@example.test")
     a, b = [
@@ -2065,6 +2153,25 @@ def test_shortcut_joins_all_and_finishes_only_its_scope(tmp_path):
     assert fresh.get(continuation.replace("update_starred", "update_working")).status_code == 401
     token = repo.claim_next_run(owner, "worker")["claim_token"]
     run = repo.start_claimed_run(owner, rid, "worker", token)
+    if paused:
+        # Reconstruct an old batch; historical rows must remain readable after upgrade.
+        with repo.connection(immediate=True) as conn:
+            payload = repo._claimed_queue(conn, owner, rid, token)
+            for row in payload["queue"]:
+                row.update(state="paused", paused_until="2025-01-01T00:00:00+00:00")
+            repo._save_queue(conn, owner, rid, payload)
+        assert repo.dispatch_journal(owner, rid, token, run)[0] == "finished"
+        result = fresh.get(continuation)
+        assert result.status_code == 200 and "1 刊因账号暂停未查询" in result.text
+        client = TestClient(app)
+        html_login(client, "alice@example.test")
+        status = client.get("/api/update/status").json()
+        assert status["provider_limits"] == {"scholarone": 3, "editorial_manager": 3} and status["max_workers"] == 6
+        assert status["scholarone_gap"] == 4
+        assert status["paused_journals"] == 2 and status["attempted_journals"] == 0
+        assert all(j["state"] == "paused" and j["paused_until"] for j in status["journals"])
+        assert all(v not in str(status) for v in ("sample", token))
+        return
     assert repo.dispatch_journal(owner, rid, token, run)[1]["id"] == a
     repo.checkpoint_journal(
         owner,
@@ -2077,3 +2184,77 @@ def test_shortcut_joins_all_and_finishes_only_its_scope(tmp_path):
     assert result.status_code == 200 and "已更新 1/1 个标星期刊" in result.text
     assert repo.active_update_request(owner)["queue"][-1]["journal_config_id"] == b
     assert "1/2" not in result.text
+
+
+def test_changes_only_mail_button_consumes_only_sent_state(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+
+    from manuscript_desk.automation_runtime import AutomationRuntime
+
+    repo, store, _, app = build(tmp_path)
+    owner = add_user(repo, "demo@example.test")
+    cfg = repo.create_journal_config(
+        owner, dict(journal_name="Journal", journal_url="https://example.test", username="sample")
+    )
+    repo.save_user_smtp(
+        owner,
+        dict(
+            host="smtp.example.test",
+            port=465,
+            security_mode="ssl",
+            sender_address="demo@example.test",
+            credential_ref=store.write(str(owner), "smtp", "synthetic"),
+        ),
+    )
+    smtp = MagicMock()
+    monkeypatch.setattr("manuscript_desk.automation_runtime.smtplib.SMTP_SSL", smtp)
+
+    def snapshot(key, detail, n):
+        repo.save_manuscript(
+            owner,
+            cfg,
+            dict(
+                original_id=key,
+                manuscript_id=key,
+                title="Sample",
+                status="Under Review",
+                detailed_status=detail,
+                recorded_at=f"2026-01-0{n} 00:00:00",
+            ),
+        )
+
+    for k in "AB":
+        snapshot(k, "Review", 1)
+        repo.acknowledge(owner, k)
+    job = repo.save_automation_job(
+        owner,
+        dict(
+            kind="email",
+            name="Daily",
+            cron_expression="30 6 * * *",
+            payload=dict(manuscript_scope="working", delivery_policy="changes_only"),
+            recipients=["demo@example.test"],
+        ),
+    )
+    for k in "AB":
+        snapshot(k, "Pending", 2)
+    runtime = AutomationRuntime(repo, store, "http://testserver")
+    with repo.connection() as conn:
+        run = conn.execute(
+            "INSERT INTO automation_job_runs(owner_user_id,job_id,status) VALUES(?,?,'running')", (owner, job)
+        ).lastrowid
+    assert runtime._run_email(owner, job, run)[1]["new_status_count"] == 2
+    message = smtp.return_value.send_message.call_args.args[0]
+    doc = BeautifulSoup(message.get_body(preferencelist=("html",)).get_content(), "html.parser")
+    link = doc.find("a", string=lambda s: s and "标记为已读" in s)["href"]
+    url, token = link.split("#token=")
+    client = TestClient(app)
+    page = client.get(url)
+    assert page.status_code == 200 and token not in page.text
+    js = BeautifulSoup(page.text, "html.parser").find("script")["src"]
+    assert "/starred/email-ack/consume" in client.get(js).text
+    snapshot("B", "Later", 3)
+    result = client.post("/starred/email-ack/consume", json={"token": token})
+    assert result.json() == {"acknowledged": 1, "skipped_newer": 1}
+    assert repo.changed_status_ids(owner) == {"B"}
+    assert client.post("/starred/email-ack/consume", json={"token": token}).status_code == 400

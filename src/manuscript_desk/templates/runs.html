@@ -1,7 +1,7 @@
 {% extends 'base.html' %}
 {% set title = '最新运行' if latest else '运行日志' %}
 {% block title %}{{ title }} · Manuscript Desk{% endblock %}
-{% block head %}<link rel="stylesheet" href="/static/ui/runs.css">{% endblock %}
+{% block head %}<link rel="stylesheet" href="/static/ui/runs.css?v=mixed1">{% endblock %}
 {% block page_title %}{{ title }}{% endblock %}
 {% block page_description %}<p>{{ '分别查看最近一次期刊更新和邮件通知。' if latest else '查看最近 50 次运行，按任务类型或结果筛选。' }}时间按 {{ current_user.timezone or 'Asia/Shanghai' }} 显示。</p>{% endblock %}
 {% block page_actions %}
@@ -25,7 +25,7 @@
       <tbody id="run-list"><tr><td colspan="5">正在读取运行记录…</td></tr></tbody>
     </table>
   </div>
-  <footer>只重试失败期刊。已停用、已恢复或无法确认的期刊会跳过。<a href="/updates">按期刊更新 →</a></footer>
+  <footer>只重试失败或因账号暂停而未查询的期刊。已停用、已恢复或无法确认的期刊会跳过。<a href="/updates">按期刊更新 →</a></footer>
 </section>
 {% endblock %}
-{% block scripts %}<script defer src="/static/ui/runs.js"></script>{% endblock %}
+{% block scripts %}<script defer src="/static/ui/runs.js?v=stages1"></script>{% endblock %}

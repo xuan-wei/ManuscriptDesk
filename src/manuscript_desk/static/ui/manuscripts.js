@@ -54,9 +54,11 @@
     return value;
   }
 
+  const journalTags = JSON.parse($('journalTagMap')?.textContent || '{}');
   function memberData(member) {
     const data = {
       journal: member.journal || '',
+      tags: journalTags[member.journal_config_id] || [],
       provider: normalizeProvider(member.provider),
       status: member.status || '',
       detail: member.detailed_status || '',
@@ -133,6 +135,7 @@
   function currentState(options) {
     return {
       journal: value('journalFilter'),
+      tag: value('journalTagFilter'),
       provider: value('providerFilter'),
       status: value('statusFilter'),
       title: value('titleFilter').trim().toLowerCase(),
@@ -157,6 +160,7 @@
     const date = selectedDate(data, state.dateType);
     return (
       (!state.journal || data.journal === state.journal) &&
+      (!state.tag || (state.tag === 'untagged' ? !data.tags.length : data.tags.includes(state.tag.slice(4)))) &&
       (!state.provider || data.provider === state.provider) &&
       statusMatches(data, state.status) &&
       (!state.title || data.title.includes(state.title)) &&

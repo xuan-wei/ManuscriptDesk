@@ -8,6 +8,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- Schema v13: private journal tags and filters in the journal, manuscript and update views. Mixed-engine scheduling supports a shared ceiling of 12 with per-user defaults of 3 + 3 and six Playwright slots.
+
+- Schema v12: persistent per-user total and per-platform update limits, bounded by shared administrator and deployment capacity.
+
+- Schema v11: mixed Selenium / Playwright routing, administrator defaults and platform limits, journal overrides and per-journal engine timings. Back up the database and SecretStore before upgrading.
+
 - Independent tenant submission-journey management with all-member search, add/edit/dissolve workflows and card deep links; replaces the manuscript-page merge modal.
 - Journey members automatically follow first-submission date (oldest to newest), with explicitly labeled unknown dates first and deterministic identifier ties; the latest known submission supplies representative content, without manual reorder controls.
 - Clean source-only repository boundary.

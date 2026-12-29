@@ -13,6 +13,15 @@ def is_ignored_current_status(provider: str, status: str) -> bool:
     return (status or "") in IGNORED_CURRENT_STATUSES.get(provider_name, set())
 
 
+def is_scholarone_draft(manuscript_id: str, status: str = "") -> bool:
+    """Draft labels are not submission identifiers, even in the coauthor queue."""
+    identifier = str(manuscript_id or "").strip()
+    return (
+        bool(re.fullmatch(r"draft(?:\s*\([^()]+\))?", identifier, re.IGNORECASE))
+        or str(status or "").strip().casefold() == "draft"
+    )
+
+
 def extract_original_id_and_version(manuscript_id: str, provider: str = "scholarone") -> tuple[str, int]:
     if provider == "editorial_manager":
         match = re.match(r"^(.+?)R(\d+)$", manuscript_id, re.IGNORECASE)

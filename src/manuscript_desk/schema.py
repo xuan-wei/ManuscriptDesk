@@ -28,6 +28,7 @@ CREATE TABLE users (
     email_verified_at TEXT,
     timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
     smtp_source TEXT NOT NULL DEFAULT 'personal' CHECK(smtp_source IN ('personal','system')),
+    update_limits_json TEXT NOT NULL DEFAULT '{}',
     disabled_at TEXT,
     purge_eligible_at TEXT,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -36,6 +37,7 @@ CREATE TABLE users (
 CREATE TABLE app_settings (
     singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
     self_registration_enabled INTEGER NOT NULL DEFAULT 0 CHECK(self_registration_enabled IN (0,1)),
+    browser_policy_json TEXT NOT NULL DEFAULT '{}',
     updated_by_user_id INTEGER,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY(updated_by_user_id) REFERENCES users(id)
@@ -136,7 +138,9 @@ CREATE TABLE journal_configs (
     username TEXT NOT NULL,
     provider TEXT NOT NULL DEFAULT 'scholarone',
     site_key TEXT NOT NULL DEFAULT '',
+    browser_engine TEXT NOT NULL DEFAULT '' CHECK(browser_engine IN ('','selenium','playwright')),
     credential_ref TEXT,
+    tags_json TEXT NOT NULL DEFAULT '[]',
     enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -378,7 +382,7 @@ CREATE TABLE automation_ack_tokens (
     FOREIGN KEY(owner_user_id) REFERENCES users(id) ON DELETE CASCADE
 );
 INSERT INTO app_schema(singleton, version, application_compatibility, migration_id)
-VALUES(1, 10, 'manuscript-desk-multitenant-v10', 'fresh');
+VALUES(1, 13, 'manuscript-desk-multitenant-v13', 'fresh');
 INSERT INTO app_settings(singleton, self_registration_enabled) VALUES(1, 0);
 """
 
@@ -705,6 +709,37 @@ def _migrate_v9_to_v10(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v10_to_v11(conn: sqlite3.Connection) -> None:
+    if "browser_policy_json" not in {row["name"] for row in conn.execute("PRAGMA table_info(app_settings)")}:
+        conn.execute("ALTER TABLE app_settings ADD COLUMN browser_policy_json TEXT NOT NULL DEFAULT '{}'")
+    if "browser_engine" not in {row["name"] for row in conn.execute("PRAGMA table_info(journal_configs)")}:
+        conn.execute(
+            "ALTER TABLE journal_configs ADD COLUMN browser_engine TEXT NOT NULL DEFAULT '' CHECK(browser_engine IN ('','selenium','playwright'))"
+        )
+    conn.execute(
+        "UPDATE app_schema SET version=11,application_compatibility='manuscript-desk-multitenant-v11',"
+        "migration_id='v10-to-v11-browser-engines',migrated_at=CURRENT_TIMESTAMP WHERE singleton=1"
+    )
+
+
+def _migrate_v11_to_v12(conn: sqlite3.Connection) -> None:
+    if "update_limits_json" not in {row["name"] for row in conn.execute("PRAGMA table_info(users)")}:
+        conn.execute("ALTER TABLE users ADD COLUMN update_limits_json TEXT NOT NULL DEFAULT '{}'")
+    conn.execute(
+        "UPDATE app_schema SET version=12,application_compatibility='manuscript-desk-multitenant-v12',"
+        "migration_id='v11-to-v12-update-limits',migrated_at=CURRENT_TIMESTAMP WHERE singleton=1"
+    )
+
+
+def _migrate_v12_to_v13(conn: sqlite3.Connection) -> None:
+    if "tags_json" not in {row["name"] for row in conn.execute("PRAGMA table_info(journal_configs)")}:
+        conn.execute("ALTER TABLE journal_configs ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'")
+    conn.execute(
+        "UPDATE app_schema SET version=13,application_compatibility='manuscript-desk-multitenant-v13',"
+        "migration_id='v12-to-v13-journal-tags',migrated_at=CURRENT_TIMESTAMP WHERE singleton=1"
+    )
+
+
 def migrate_database(db_path: str | Path) -> None:
     conn = connect(db_path)
     try:
@@ -740,6 +775,15 @@ def migrate_database(db_path: str | Path) -> None:
         if version == 9:
             _migrate_v9_to_v10(conn)
             version = 10
+        if version == 10:
+            _migrate_v10_to_v11(conn)
+            version = 11
+        if version == 11:
+            _migrate_v11_to_v12(conn)
+            version = 12
+        if version == 12:
+            _migrate_v12_to_v13(conn)
+            version = 13
         if version != APP_SCHEMA_VERSION:
             raise SchemaError(f"unsupported schema version: {version}")
         conn.commit()

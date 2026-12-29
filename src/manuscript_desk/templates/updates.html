@@ -1,12 +1,13 @@
 {% extends "base.html" %}
-{% from "_macros.html" import icon %}
+{% from "_macros.html" import icon, tag_filter %}
 {% block title %}期刊更新 · Manuscript Desk{% endblock %}
-{% block head %}<link rel="stylesheet" href="/static/ui/updates.css">{% endblock %}
+{% block head %}<link rel="stylesheet" href="/static/ui/updates.css?v=tags1">{% endblock %}
 {% block page_title %}期刊更新{% endblock %}
-{% block page_description %}<p>更新时可继续加刊。同一轮内每刊只查一次，包括已完成的期刊。</p>{% endblock %}
+{% block page_description %}<p>更新中可继续加刊，本轮自动去重。</p>{% endblock %}
 {% block page_actions %}<a class="app-button app-button-secondary" href="/?view=changed">查看有新状态的稿件</a>{% endblock %}
 {% block content %}
 <section class="app-surface updates" aria-label="手动更新" data-active="{{ 'true' if update.active else 'false' }}">
+  {% if journal_tags %}<div class="update-tag-filter">{{ tag_filter(journal_tags) }} <span id="update-tag-hint" role="status"></span></div>{% endif %}
   <div class="update-tools">
     {% for scope, label, symbol, count in [('all', '全部更新', 'refresh', enabled_count), ('working', '更新进行中稿件', 'clock', working|length), ('starred', '更新标星稿件', 'star', starred|length)] %}
     <button type="button" class="app-button{% if scope != 'all' %} app-button-secondary{% endif %}" data-scope="{{ scope }}" {% if not count %}data-unavailable disabled{% endif %}>
@@ -14,6 +15,23 @@
     </button>
     {% endfor %}
   </div>
+  <details class="update-limits">
+    <summary>并发设置 <span id="limits-summary">总计最多 {{ update.max_workers }} 刊{% for key,rule in update.providers.items() %} · {{ rule.name }} {{ update.provider_limits[key] }} 刊{% if rule.gap %}，间隔 {{ rule.gap }} 秒{% endif %}{% endfor %}</span></summary>
+    <form id="limits-form" method="post">
+      {% for key in ['total'] + (update.providers | list) %}
+      <label>{{ '我的总并发' if key == 'total' else update.providers[key].name }}
+        <select name="{{ key }}" class="account-select" data-ceiling="{{ update.ceilings[key] }}" data-default="{{ update.defaults.get(key, 0) }}">
+          <option value="">{{ '自动（按平台合计）' if key == 'total' else '跟随系统（' ~ update.defaults[key] ~ ' 刊）' }}</option>
+          {% for n in range(1, update.ceilings[key] + 1) %}<option value="{{ n }}"{% if update.preferences.get(key) == n %} selected{% endif %}>{{ n }} 刊</option>{% endfor %}
+        </select>
+      </label>
+      {% endfor %}
+      <button class="app-button" type="submit">保存设置</button>
+      <button class="app-button app-button-secondary" type="button" id="limits-reset">恢复默认</button>
+    </form>
+    <p class="account-help">总并发限制两个平台合计的查询数。仅调高总并发不会提高平台并发。Playwright 最多同时查询 6 刊。已开始的查询不中断。</p>
+    <p id="limits-feedback" role="status"></p>
+  </details>
   <div class="queue-line">
     <strong id="queue-state">{{ '本轮' if update.active else '最近一轮' }} · 并行 {{ update.running }} / {{ update.max_workers }}</strong>
     <span id="queue-detail">{{ update.message or '尚未发起更新' }}</span>
@@ -28,17 +46,18 @@
   </div>
   <ul class="journal-list" aria-label="逐刊更新">
     {% for j in journals %}
-    <li data-config="{{ j.id }}">
+    <li data-config="{{ j.id }}" data-provider="{{ j.provider }}" data-tags='{{ j.tags | tojson }}' data-working="{{ 1 if j.id in working else 0 }}" data-starred="{{ 1 if j.id in starred else 0 }}">
       <input type="checkbox" aria-label="选择 {{ j.journal_name }}" value="{{ j.id }}" {% if not j.enabled %}disabled{% endif %}>
       <div class="journal-name">
         <strong>{% if j.short_name %}<span>{{ j.short_name }}</span> {% endif %}{{ j.journal_name }}</strong>
-        <small>{{ 'Editorial Manager' if j.provider == 'editorial_manager' else 'ScholarOne' }}{% if not j.enabled %} · 已停用{% endif %}{% if j.id in working %} · 进行中{% endif %}{% if j.id in starred %} · ★ 标星{% endif %}</small>
+        {% for tag in j.tags %}<span class="update-tag">{{ tag }}</span>{% endfor %}
+        <small>{{ update.providers[j.provider].name }}{% if not j.enabled %} · 已停用{% endif %}{% if j.id in working %} · 进行中{% endif %}{% if j.id in starred %} · ★ 标星{% endif %}</small>
       </div>
       <div class="journal-progress"></div>
       <div class="journal-result">
         {% if j.query_time %}
         <small>上次查询 <time data-utc="{{ j.query_time }}">{{ j.query_time }} UTC</time></small>
-        {% if j.success %}查到 {{ j.manuscripts_found }} 条记录{% else %}<span class="problem">查询失败</span>{% endif %}
+        {% if j.success %}查到 {{ j.manuscripts_found }} 条记录{% elif j.manuscripts_found %}<span class="problem">查询不完整 · 已保存 {{ j.manuscripts_found }} 条</span>{% else %}<span class="problem">查询失败</span>{% endif %}
         {% else %}尚未查询{% endif %}
       </div>
       <button type="button" class="app-button app-button-secondary" data-scope="journal" data-journal="{{ j.id }}" aria-label="更新 {{ j.journal_name }}" {% if not j.enabled %}data-unavailable disabled{% endif %}>更新</button>
@@ -49,4 +68,4 @@
   <footer>期刊查询成功不代表每篇稿件都已查到。快捷页的 Last Checked 只在查到该稿件时更新。<a href="/config">期刊配置</a></footer>
 </section>
 {% endblock %}
-{% block scripts %}<script src="/static/ui/updates.js" defer></script>{% endblock %}
+{% block scripts %}<script src="/static/ui/updates.js?v=tags1" defer></script>{% endblock %}

@@ -187,3 +187,33 @@
     min-height: 42px;
   }
 }
+
+.run-engines {
+  margin: 6px 0;
+  font-size: 13px;
+}
+.run-engines summary {
+  color: var(--app-primary);
+  cursor: pointer;
+  padding: 5px 0;
+}
+.run-engines > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 6em 4.5em 2.3em;
+  align-items: baseline;
+  gap: 6px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--app-border-soft);
+}
+.run-engines > div span:nth-child(3) {
+  text-align: right;
+}
+@media (max-width: 600px) {
+  .run-engines > div {
+    grid-template-columns: 1fr auto auto;
+  }
+  .run-engines > div span:first-child {
+    grid-column: 1/-1;
+    font-weight: 600;
+  }
+}

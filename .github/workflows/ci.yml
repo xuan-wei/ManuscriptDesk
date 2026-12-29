@@ -38,5 +38,10 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - run: docker build --pull --no-cache -t manuscript-desk:ci .
+      - name: Exercise isolated Playwright sessions and synthetic portals offline
+        run: |
+          docker run --rm --network=none --read-only --cap-drop=ALL \
+            --security-opt=no-new-privileges:true --shm-size=2g --tmpfs /tmp:size=512m,mode=1777 \
+            -v "$PWD/tests/offline_pool.py:/offline_pool.py:ro" manuscript-desk:ci python -I -B /offline_pool.py
       - run: python scripts/init_deployment.py "$RUNNER_TEMP/manuscript-desk" --public-base-url http://127.0.0.1:8008 --admin-email admin@example.com
       - run: docker compose -f "$RUNNER_TEMP/manuscript-desk/compose.yml" config --quiet

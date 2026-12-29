@@ -751,7 +751,18 @@
         change('/api/manuscripts/acknowledge-all?scope=all', 'POST', null, '已确认全部变化。');
       return;
     }
-    if (action === 'detail' || (action === 'star' && c.journey_id)) {
+    if (action === 'star') {
+      const starred = b.getAttribute('aria-pressed') === 'true';
+      const ids = JSON.parse(b.dataset.starIds);
+      change(
+        '/api/manuscript-batch',
+        'POST',
+        { action: starred ? 'unstar' : 'star', ids },
+        starred ? '已取消标星。' : '已标星。',
+      );
+      return;
+    }
+    if (action === 'detail') {
       openDetail(c);
       return;
     }
@@ -769,7 +780,7 @@
       else notify('没有对应的期刊配置。');
     }
     if (action === 'ack') change(idPath(m) + '/acknowledge', 'POST', null, '已确认该投稿的新状态。');
-    if (action === 'toggle' || action === 'star') change(idPath(m) + '/star', 'POST', null, '标星已更新。');
+    if (action === 'toggle') change(idPath(m) + '/star', 'POST', null, '标星已更新。');
     if (action === 'hide' || action === 'hide-member') {
       const whole = action === 'hide' && c.journey_id,
         hidden = whole ? c.hidden : m.is_hidden;
@@ -791,7 +802,7 @@
   document.addEventListener('click', (e) => {
     const row = e.target.closest('tr[data-index]'),
       c = row ? cards[+row.dataset.index] : null;
-    const b = e.target.closest('[data-do]');
+    const b = e.target.closest('[data-do]') || e.target.closest('td[data-col="star"]')?.querySelector('button');
     if (b) {
       act(b.dataset.do, c || (b.closest('#detailDialog') ? activeCard : null), b);
       return;

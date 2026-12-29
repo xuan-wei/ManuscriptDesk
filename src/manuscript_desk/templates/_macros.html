@@ -24,10 +24,19 @@
 </svg>
 {%- endmacro %}
 
-{% macro nav_link(request, target, href, label, icon_name) -%}
+{% macro nav_link(request, target, href, label, icon_name, badge=None) -%}
 <a class="app-nav-link{% if is_nav_active(request, target) %} is-active{% endif %}" href="{{ href }}"{% if is_nav_active(request, target) %} aria-current="page"{% endif %}>
   {{ icon(icon_name) }}<span>{{ label }}</span>
+  {% if badge is not none %}<span class="app-nav-badge" data-nav-new-count role="status"{% if badge %} title="{{ badge }} 项待确认"{% else %} hidden{% endif %}>{{ '99+' if badge > 99 else badge or '' }}</span>{% endif %}
 </a>
+{%- endmacro %}
+
+{% macro tag_filter(tags) -%}
+<select id="journalTagFilter" class="account-select" aria-label="按期刊标签筛选">
+  <option value="">所有标签</option>
+  <option value="untagged">未加标签</option>
+  {% for tag in tags %}<option value="tag:{{ tag }}">{{ tag }}</option>{% endfor %}
+</select>
 {%- endmacro %}
 
 {% macro csrf_input(csrf_token) -%}

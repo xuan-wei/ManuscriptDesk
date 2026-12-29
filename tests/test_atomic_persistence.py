@@ -150,3 +150,47 @@ def test_duplicate_validation_is_not_skipped(tmp_path):
                 "manuscripts": [manuscript("GOOD"), {"original_id": "GOOD", "manuscript_id": []}],
             },
         )
+
+
+def test_scholarone_placeholders_excluded_before_dedup_and_storage(tmp_path):
+    repo, owner, journal = setup_repo(tmp_path)
+    valid = manuscript("SYN-0001")
+    revision = dict(valid, manuscript_id="SYN-0001.R1", version_number=2, status="Revision")
+    rows = [
+        dict(manuscript("draft"), status="Under Review", detailed_status="Unknown"),
+        dict(manuscript(" Draft "), author_role="coauthor", status="Draft"),
+        dict(manuscript("Draft (SYN-0001)"), status="Draft"),
+        dict(valid, status="Draft"),
+        valid,
+        revision,
+        manuscript("DRAFT-2026-99"),
+    ]
+    assert repo.persist_journal_result(owner, journal, {"outcome": "complete", "manuscripts": rows}) == 3
+    with repo.connection() as conn:
+        assert [r[0] for r in conn.execute("SELECT manuscript_id FROM manuscript_records ORDER BY id")] == [
+            "SYN-0001",
+            "SYN-0001.R1",
+            "DRAFT-2026-99",
+        ]
+        assert conn.execute("SELECT manuscripts_found FROM query_logs").fetchone()[0] == 3
+    with pytest.raises(ValueError, match="unsubmitted"):
+        repo.save_manuscript(owner, journal, rows[0])
+    assert repo.persist_journal_result(owner, journal, {"outcome": "complete", "manuscripts": rows[:3]}) == 0
+    with repo.connection() as conn:
+        assert conn.execute("SELECT count(*) FROM manuscript_records").fetchone()[0] == 3
+        assert conn.execute("SELECT success FROM query_logs ORDER BY id DESC LIMIT 1").fetchone()[0] == 0
+
+
+def test_placeholder_filter_does_not_change_other_providers(tmp_path):
+    repo, owner, _ = setup_repo(tmp_path)
+    journal = repo.create_journal_config(
+        owner, dict(journal_name="Synthetic EM", journal_url="https://example.test", provider="editorial_manager")
+    )
+    assert (
+        repo.persist_journal_result(
+            owner,
+            journal,
+            {"outcome": "complete", "manuscripts": [dict(manuscript("draft"), provider="editorial_manager")]},
+        )
+        == 1
+    )

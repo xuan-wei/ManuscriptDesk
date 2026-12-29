@@ -43,6 +43,7 @@
 }
 .updates .problem,
 #update-feedback.problem,
+[data-state='paused'] .journal-progress strong,
 [data-state='failed'] .journal-progress strong {
   color: #933b18;
 }
@@ -216,3 +217,46 @@
     height: 21px;
   }
 }
+
+.update-limits {
+  margin-top: 14px;
+  font-size: 14px;
+}
+.update-limits summary {
+  cursor: pointer;
+  padding-block: 6px;
+  color: var(--app-primary);
+  font-weight: 650;
+}
+#limits-summary {
+  margin-left: 8px;
+  color: var(--app-muted);
+  font-size: 13px;
+  font-weight: 500;
+}
+#limits-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: end;
+  margin: 10px 0;
+}
+#limits-form label {
+  display: grid;
+  gap: 5px;
+  font-weight: 600;
+}
+#limits-form select { font-weight: 400; }
+#limits-feedback { margin: 6px 0 0; }
+#limits-feedback:empty { display: none; }
+@media (max-width: 620px) {
+  #limits-summary { display: block; margin: 4px 0 0; }
+  #limits-form label { width: 100%; grid-template-columns: 1fr 1.3fr; align-items: center; }
+  #limits-form select { min-width: 0; padding-inline: 5px; }
+  #limits-form button { flex: 1; }
+}
+
+.update-tag-filter { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 12px; font-size: 13px; color: var(--app-muted); }
+.update-tag-filter select { max-width: 220px; }
+.journal-list li[hidden] { display: none; }
+.update-tag { display: inline-block; margin: 2px 2px 2px 4px; border-radius: 6px; padding: 3px 7px; background: var(--app-primary-soft); color: var(--app-primary); font-size: 12px; overflow-wrap: anywhere; max-width: 100%; }

@@ -90,6 +90,6 @@ docker compose up -d
 3. 确认 HTTPS origin 与 `MANUSCRIPT_DESK_PUBLIC_BASE_URL` 完全一致。
 4. 重启并重新创建容器，确认管理员账号仍然存在。
 5. 按照 [备份与恢复](backup-restore.md) 创建并演练一次数据库与 SecretStore 配对备份。
-6. 如果有测试账号，执行一次受控更新，确认 Chromium 和 ChromeDriver 工作正常。
+6. 在不挂载生产数据的容器中执行 `python -m manuscript_desk.browser_pool`，检查 Playwright 与系统 Chromium。经授权后再用测试账号逐个验证两类投稿平台；离线自检不能替代真实站点验证。
 
 不要让两个生产容器或两个调度器同时读写同一套状态目录。

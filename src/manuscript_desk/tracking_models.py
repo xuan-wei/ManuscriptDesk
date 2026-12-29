@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from enum import Enum
 
+from .tracking_policy import is_scholarone_draft
+
 
 class TrackingErrorCode(str, Enum):
     BROWSER_START_FAILED = "browser_start_failed"
@@ -22,8 +24,13 @@ class TrackingErrorCode(str, Enum):
 # a stable failure shape so operators can tell availability, authentication, and
 # provider-layout regressions apart.
 class TrackingDiagnosticCode(str, Enum):
+    PROVIDER_ENTRY_DENIED = "provider_entry_denied"
+    PROVIDER_LOGIN_DENIED = "provider_login_denied"
+    PROVIDER_ACCESS_DENIED = "provider_access_denied"
+    PROVIDER_RATE_LIMITED = "provider_rate_limited"
     PROVIDER_LOGIN_VERIFICATION = "provider_login_verification"
     PROVIDER_LOGIN_REJECTED = "provider_login_rejected"
+    PROVIDER_LOGIN_FORM_TIMEOUT = "provider_login_form_timeout"
     PROVIDER_LOGIN_RESPONSE_TIMEOUT = "provider_login_response_timeout"
     PROVIDER_LOGIN_PAGE_UNAVAILABLE = "provider_login_page_unavailable"
     PROVIDER_AUTHOR_DASHBOARD_UNAVAILABLE = "provider_author_dashboard_unavailable"
@@ -132,7 +139,7 @@ class ManuscriptSnapshot:
         return asdict(self)
 
 
-def unique_manuscript_snapshots(records: list[dict]) -> list[dict]:
+def unique_manuscript_snapshots(records: list[dict], *, provider: str | None = None) -> list[dict]:
     """Validate a journal batch and retain its first observation of each revision."""
     unique = {}
     for record in records:
@@ -140,6 +147,12 @@ def unique_manuscript_snapshots(records: list[dict]) -> list[dict]:
             not isinstance(record.get(key), str) or not record[key].strip() for key in ("original_id", "manuscript_id")
         ):
             raise ValueError("invalid manuscript result")
+        # Filter before deduplication: an unsubmitted row must not win over
+        # a real submission returned by another author queue.
+        if (provider or record.get("provider")) == "scholarone" and is_scholarone_draft(
+            record["manuscript_id"], record.get("status", "")
+        ):
+            continue
         key = (record["original_id"], record["manuscript_id"])
         unique.setdefault(key, record)
     return list(unique.values())

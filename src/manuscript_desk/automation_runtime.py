@@ -5,17 +5,20 @@ import smtplib
 import ssl
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from email.utils import make_msgid
+from zoneinfo import ZoneInfo
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 
-from .repository import Repository, SmtpUnavailableError, manuscript_fingerprint
+from .browser_pool import PoolStopped
+from .digest import digest_heading, format_transition
+from .repository import Repository, SmtpUnavailableError
 from .secrets_store import SecretStore
 from .security import random_token, token_hash
 from .tracking_service import TenantRunContext, TrackingService
@@ -62,6 +65,7 @@ class AutomationRuntime:
         with self._lock:
             if self._thread and self._thread.is_alive():
                 return
+            self.tracking.restart()
             self._stop.clear()
             self._reload_jobs()
             self.scheduler.add_job(
@@ -82,6 +86,7 @@ class AutomationRuntime:
         self._stop.set()
         if self.scheduler.running:
             self.scheduler.shutdown(wait=False)
+        self.tracking.close()
         thread = self._thread
         if thread and thread.is_alive():
             thread.join(timeout=10)
@@ -173,6 +178,11 @@ class AutomationRuntime:
         context = TenantRunContext(batch.owner, batch.owner, batch.request_id, batch.run_id)
         try:
             result = self.tracking._track_one(context, config, True)
+        except PoolStopped:
+            # Do not turn a service shutdown into a failed query or a terminal checkpoint.
+            if self._stop.is_set():
+                return
+            raise
         except Exception:
             result = {"success": False, "error_code": "tracking_failed"}
         self.repository.checkpoint_journal(batch.owner, batch.request_id, batch.token, config["id"], result)
@@ -181,6 +191,8 @@ class AutomationRuntime:
         limit = self.tracking.max_workers
         batches = deque()
         pending = {}
+        providers = {}
+        engines = {}
         mail = None
         with (
             ThreadPoolExecutor(max_workers=limit, thread_name_prefix="journal") as pool,
@@ -192,6 +204,8 @@ class AutomationRuntime:
                     for future in list(pending):
                         if future.done():
                             batch = pending.pop(future)
+                            providers.pop(future, None)
+                            engines.pop(future, None)
                             if future is mail:
                                 mail = None
                             try:
@@ -254,15 +268,39 @@ class AutomationRuntime:
                         if not capacity:
                             break
                         try:
+                            # Decide eligibility before marking a journal running. A busy
+                            # ScholarOne lane must not hide a later available EM journal.
+                            counts = Counter(providers.values())
+                            engine_counts = Counter(engines.values())
+                            own = Counter(name for job, name in providers.items() if pending[job].owner == batch.owner)
                             action, config = self.repository.dispatch_journal(
-                                batch.owner, batch.request_id, batch.token, batch.run_id
+                                batch.owner,
+                                batch.request_id,
+                                batch.token,
+                                batch.run_id,
+                                ceiling=limit,
+                                admission=lambda name, rule, engine: self.tracking.pacing.available(
+                                    batch.owner,
+                                    name,
+                                    rule,
+                                    counts[name],
+                                    sum(own.values()),
+                                    own[name],
+                                    engine,
+                                    engine_counts[engine],
+                                    len(providers),
+                                ),
                             )
                         except LookupError:
                             action = "lost"
                         batches.popleft()
                         remaining -= 1
                         if action == "dispatch":
-                            pending[pool.submit(self._query, batch, config)] = batch
+                            future = pool.submit(self._query, batch, config)
+                            pending[future] = batch
+                            providers[future] = config["provider"]
+                            engines[future] = config["effective_engine"]
+                            self.tracking.pacing.dispatched(config["provider"])
                             remaining = len(batches)
                         if action in ("dispatch", "waiting"):
                             batches.append(batch)
@@ -279,7 +317,6 @@ class AutomationRuntime:
         job = self.repository.get_automation_job(owner, job_id)
         if not job or job["kind"] != "email":
             raise LookupError("email job not found")
-        smtp = self.repository.resolve_automation_smtp(owner)
         recipients = job.get("recipients") or []
         if not recipients:
             raise RuntimeError("email recipients are not configured")
@@ -287,20 +324,17 @@ class AutomationRuntime:
         scope = payload.get("manuscript_scope", "all")
         items = self.repository.email_items(owner, scope)
         if payload.get("delivery_policy") == "changes_only":
-            with self.repository.connection() as conn:
-                prior = {
-                    row["original_id"]: row["state_fingerprint"]
-                    for row in conn.execute(
-                        "SELECT original_id,state_fingerprint FROM automation_email_manuscript_state WHERE owner_user_id=? AND job_id=?",
-                        (owner, job_id),
-                    )
-                }
-            items = [item for item in items if prior.get(item["original_id"]) != manuscript_fingerprint(item)]
+            items = self.repository.digest_changes(owner, job_id, items)
+            new_items = items
+        else:
+            unread_ids = self.repository.unread_status_ids(owner, items)
+            new_items = [item for item in items if item["original_id"] in unread_ids]
         if not items:
             return "no_changes", {"item_count": 0}
 
-        unread_ids = self.repository.unread_status_ids(owner, items)
-        new_items = [item for item in items if item["original_id"] in unread_ids]
+        transitions = self.repository.digest_transitions(owner, new_items)
+        zone = ZoneInfo(job["timezone"])
+        smtp = self.repository.resolve_automation_smtp(owner)
         raw_ack = random_token() if new_items else None
         expires_at = (datetime.now(timezone.utc) + timedelta(days=7)).isoformat() if raw_ack else None
         message_id = make_msgid(domain="manuscript-desk.local")
@@ -314,7 +348,7 @@ class AutomationRuntime:
             run_id,
         )
         try:
-            self._send_digest(smtp, recipients, items, new_items, raw_ack, message_id)
+            self._send_digest(smtp, recipients, items, new_items, raw_ack, message_id, transitions, zone)
         except Exception as exc:
             self.repository.mark_email_delivery(owner, delivery_id, "failed")
             logger.error(
@@ -327,13 +361,7 @@ class AutomationRuntime:
             raise RuntimeError("email_delivery_failed") from exc
         self.repository.mark_email_delivery(owner, delivery_id, "sent")
         with self.repository.connection(immediate=True) as conn:
-            for item in items:
-                conn.execute(
-                    """INSERT INTO automation_email_manuscript_state(owner_user_id,job_id,original_id,state_fingerprint)
-                       VALUES(?,?,?,?) ON CONFLICT(owner_user_id,job_id,original_id) DO UPDATE SET
-                       state_fingerprint=excluded.state_fingerprint,updated_at=CURRENT_TIMESTAMP""",
-                    (owner, job_id, item["original_id"], manuscript_fingerprint(item)),
-                )
+            self.repository.save_digest_state(conn, owner, job_id, items)
         return "success", {
             "item_count": len(items),
             "new_status_count": len(new_items),
@@ -359,10 +387,13 @@ class AutomationRuntime:
         new_items: list[dict],
         ack_token: str | None,
         message_id: str,
+        transitions: dict,
+        zone: ZoneInfo,
     ) -> None:
         password = self.secret_store.read(config["credential_ref"])
         message = EmailMessage()
-        message["Subject"] = f"Manuscript Desk · {len(new_items)}/{len(items)} 篇新状态"
+        subject, intro = digest_heading(len(items), len(new_items))
+        message["Subject"] = f"Manuscript Desk · {subject}"
         message["From"] = (
             f"{config['sender_name']} <{config['sender_address']}>"
             if config.get("sender_name")
@@ -372,19 +403,23 @@ class AutomationRuntime:
         message["Message-ID"] = message_id
 
         new_ids = {item["original_id"] for item in new_items}
-        lines = [
-            "Manuscript Desk 稿件状态摘要",
-            f"本次共 {len(items)} 篇稿件，其中 {len(new_items)} 篇有未读新状态。",
-            "",
-        ]
+        lines = ["Manuscript Desk 稿件状态摘要", intro, ""]
+        status_blocks = {}
         for item in items:
-            marker = "[新状态] " if item["original_id"] in new_ids else ""
+            key = item["original_id"]
+            marker = "[新状态] " if key in new_ids else ""
+            status_lines, status_blocks[key] = format_transition(
+                item,
+                transitions.get(key, {}),
+                zone,
+                self._status_color(item.get("detailed_status") or item.get("status")),
+            )
             lines.extend(
                 [
-                    f"{marker}{item.get('title') or item.get('manuscript_id') or item['original_id']}",
+                    f"{marker}{item.get('title') or item.get('manuscript_id') or key}",
                     f"期刊：{item.get('journal', '')}",
-                    f"稿件编号：{item.get('manuscript_id') or item['original_id']}",
-                    f"当前状态：{item.get('detailed_status') or item.get('status', '')}",
+                    f"稿件编号：{item.get('manuscript_id') or key}",
+                    *status_lines,
                     "",
                 ]
             )
@@ -401,8 +436,6 @@ class AutomationRuntime:
         cards = []
         for item in items:
             is_new = item["original_id"] in new_ids
-            status = str(item.get("detailed_status") or item.get("status") or "未知状态")
-            status_text, status_bg = self._status_color(status)
             new_badge = (
                 '<span style="display:inline-block;margin-left:8px;padding:3px 8px;'
                 "border-radius:999px;background:#7c3aed;color:#ffffff;font-size:12px;"
@@ -422,10 +455,8 @@ class AutomationRuntime:
                       {html.escape(str(item.get("journal") or ""))}<br>
                       {html.escape(str(item.get("manuscript_id") or item["original_id"]))}
                     </div>
-                    <div style="margin-top:13px;">
-                      <span style="display:inline-block;padding:5px 10px;border-radius:999px;background:{status_bg};color:{status_text};font-size:13px;font-weight:700;">
-                        {html.escape(status)}
-                      </span>
+                    <div style="margin-top:13px;font-size:14px;line-height:1.6;">
+                      {status_blocks[item["original_id"]]}
                     </div>
                   </td></tr>
                 </table>
@@ -466,7 +497,7 @@ class AutomationRuntime:
           <div style="font-size:12px;font-weight:800;letter-spacing:.14em;color:#d8d1ff;">MANUSCRIPT DESK</div>
           <div style="margin-top:8px;font-size:26px;line-height:1.25;font-weight:800;">稿件状态摘要</div>
           <div style="margin-top:10px;font-size:14px;line-height:1.7;color:#eeeaff;">
-            本次共 {len(items)} 篇稿件，其中 <strong>{len(new_items)}</strong> 篇有未读新状态。
+            {html.escape(intro)}
           </div>
         </td></tr>
         <tr><td style="padding:24px 28px 12px;">

@@ -12,3 +12,30 @@
   .app-sidebar{padding-block:12px}.app-nav-group{margin-bottom:10px}.app-nav-link{margin-block:0}
   .app-sidebar-footer{padding-top:9px}.app-brand-row{padding-bottom:12px}
 }
+
+.app-nav-badge:not([hidden]) {
+  flex: none;
+  margin-inline-start: auto;
+  min-width: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: #cf3044;
+  color: white;
+  font-size: 12px;
+  font-weight: 750;
+  font-variant-numeric: tabular-nums;
+  line-height: 20px;
+  text-align: center;
+}
+.app-menu-button { position: relative; }
+.app-menu-button[data-has-changes]::after {
+  content: '';
+  position: absolute;
+  top: 7px;
+  right: 6px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #cf3044;
+  box-shadow: 0 0 0 2px var(--app-bg);
+}

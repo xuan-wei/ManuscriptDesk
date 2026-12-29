@@ -89,7 +89,7 @@ def create_chrome_driver(headless: bool = True) -> webdriver.Chrome:
 
     service = Service(_driver_path())
     service.env = {
-        **os.environ,
+        **{key: os.environ[key] for key in ("PATH", "LANG", "TZ", "DISPLAY", "XAUTHORITY") if key in os.environ},
         "HOME": str(root / "home"),
         "XDG_CONFIG_HOME": str(root / "config"),
         "XDG_CACHE_HOME": str(root / "cache"),

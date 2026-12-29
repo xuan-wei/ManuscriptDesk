@@ -173,7 +173,7 @@ def test_schema_v8_migrates_smtp_sources_and_health(tmp_path):
         "last_tested_at",
         "last_test_error_code",
     } <= smtp_columns
-    assert marker == "v9-to-v10-compact-run-history"
+    assert marker == "v12-to-v13-journal-tags"
 
 
 def test_schema_v9_migrates_urls_and_compacts_run_history(tmp_path):
@@ -260,7 +260,7 @@ def test_schema_v9_migrates_urls_and_compacts_run_history(tmp_path):
     }
     assert summaries[1]["message_code"] == "historical_summary_unavailable"
     assert "SECRET" not in json.dumps(summaries) and "private.example" not in json.dumps(summaries)
-    assert marker == "v9-to-v10-compact-run-history"
+    assert marker == "v12-to-v13-journal-tags"
 
 
 def test_shortcut_settings_are_owner_scoped(tmp_path):

@@ -6,14 +6,14 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>{% block title %}{{ app_name }}{% endblock %}</title>
   <meta name="csrf-token" content="{{ csrf_token | default('', true) }}">
-  <link rel="stylesheet" href="/static/ui/shell.css?v=runs1">
+  <link rel="stylesheet" href="/static/ui/shell.css?v=changes1">
   <link rel="stylesheet" href="/static/ui/account.css">
   {% block head %}{% endblock %}
 </head>
 <body class="app-body {% block body_class %}{% endblock %}">
   <a class="app-skip-link" href="#app-main">跳到主要内容</a>
   <div class="app-mobile-bar">
-    <button class="app-menu-button" type="button" data-sidebar-open aria-expanded="false" aria-controls="app-sidebar" aria-label="打开导航菜单">{{ icon('menu') }}</button>
+    <button class="app-menu-button" type="button" data-sidebar-open aria-expanded="false" aria-controls="app-sidebar" {% if nav_changed_count %}data-has-changes aria-label="打开导航菜单，{{ nav_changed_count }} 项待确认"{% else %}aria-label="打开导航菜单"{% endif %}>{{ icon('menu') }}</button>
     <a class="app-mobile-brand" href="{{ '/admin/users' if current_user and current_user.is_admin else '/' }}">Manuscript <span>Desk</span></a>
   </div>
   <div class="app-backdrop" data-sidebar-backdrop hidden></div>
@@ -30,7 +30,7 @@
       </section>
       <section class="app-nav-group" aria-labelledby="nav-admin-system">
         <h2 id="nav-admin-system">系统</h2>
-        {{ nav_link(request, '/admin/settings', '/admin/settings', '注册与系统 SMTP', 'settings') }}
+        {{ nav_link(request, '/admin/settings', '/admin/settings', '系统设置', 'settings') }}
         {{ nav_link(request, '/admin/audit', '/admin/audit', '审计记录', 'shield') }}
         {{ nav_link(request, '/admin/health', '/admin/health', '系统健康', 'activity') }}
       </section>
@@ -40,7 +40,7 @@
         {{ nav_link(request, 'manuscripts', '/?view=all', '全部稿件', 'papers') }}
         {{ nav_link(request, 'ongoing', '/?view=ongoing', '进行中', 'clock') }}
         {{ nav_link(request, 'starred', '/?view=starred', '标星稿件', 'star') }}
-        {{ nav_link(request, 'changed', '/?view=changed', '有新状态', 'activity') }}
+        {{ nav_link(request, 'changed', '/?view=changed', '有新状态', 'activity', nav_changed_count) }}
         {{ nav_link(request, 'hidden', '/?view=hidden', '隐藏稿件', 'archive') }}
         {{ nav_link(request, '/journeys', '/journeys', '投稿历程', 'link') }}
       </section>
@@ -86,7 +86,7 @@
       <div class="app-page-content">{% block content %}{% endblock %}</div>
     </main>
   </div>
-  <script src="/static/ui/shell.js" defer></script>
+  <script src="/static/ui/shell.js?v=changes1" defer></script>
   <script src="/static/ui/account.js" defer></script>
   {% block scripts %}{% endblock %}
 </body>

@@ -62,7 +62,7 @@ class AccountService:
         cutoff = (datetime.now(timezone.utc) - timedelta(seconds=window_seconds)).strftime("%Y-%m-%d %H:%M:%S")
         digest = self._subject_hash(subject)
         with self.repository.connection(immediate=True) as conn:
-            conn.execute("DELETE FROM rate_limit_events WHERE occurred_at < ?", (cutoff,))
+            conn.execute("DELETE FROM rate_limit_events WHERE action=? AND occurred_at < ?", (action, cutoff))
             count = conn.execute(
                 "SELECT COUNT(*) FROM rate_limit_events WHERE action=? AND subject_hash=? AND occurred_at>=?",
                 (action, digest, cutoff),

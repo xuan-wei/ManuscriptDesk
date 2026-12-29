@@ -4,11 +4,13 @@ import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from manuscript_desk.automation_runtime import AutomationRuntime
+from manuscript_desk.browser_engines import PROVIDERS
 from manuscript_desk.repository import Repository
 from manuscript_desk.schema import create_database
 from manuscript_desk.secrets_store import SecretStore
@@ -36,15 +38,15 @@ def setup(tmp_path):
     return repo, secrets, alice, bob
 
 
-def config(repo, secrets, owner, name):
+def config(repo, secrets, owner, name, provider="scholarone", username="same@example.test"):
     ref = secrets.write(str(owner), "credentials", "test-password")
     return repo.create_journal_config(
         owner,
         {
             "journal_name": name,
             "journal_url": "https://example.test",
-            "username": "same@example.test",
-            "provider": "scholarone",
+            "username": username,
+            "provider": provider,
             "credential_ref": ref,
         },
     )
@@ -197,6 +199,53 @@ def test_tracking_retries_browser_timeout_once_with_fresh_tracker(tmp_path):
     assert len(trackers) == 2 and all(tracker.closed for tracker in trackers)
 
 
+@pytest.mark.parametrize("provider", ["scholarone", "editorial_manager"])
+@pytest.mark.parametrize(
+    "diagnostic",
+    [TrackingDiagnosticCode.PROVIDER_LOGIN_FORM_TIMEOUT, TrackingDiagnosticCode.PROVIDER_LOGIN_RESPONSE_TIMEOUT],
+)
+@pytest.mark.parametrize("recover", [True, False])
+def test_login_timeout_retry_in_real_queue(tmp_path, provider, diagnostic, recover):
+    repo, store, owner, _ = setup(tmp_path)
+    config(repo, store, owner, "Example", provider)
+    trackers = []
+
+    class Timeout(FakeProvider):
+        closed = False
+        stage = (
+            "login_response" if diagnostic == TrackingDiagnosticCode.PROVIDER_LOGIN_RESPONSE_TIMEOUT else "login_form"
+        )
+
+        def fetch(self, cfg, credentials):
+            if not recover or len(trackers) == 1:
+                raise ProviderLoginError(diagnostic)
+            return super().fetch(cfg, credentials)
+
+        def close(self):
+            self.closed = True
+
+    def factory(_provider, _headless):
+        assert all(t.closed for t in trackers)
+        trackers.append(Timeout())
+        return trackers[-1]
+
+    runtime = AutomationRuntime(repo, store, "https://example.test")
+    runtime.tracking = TrackingService(repo, store, provider_factory=factory)
+    summary = run_batch(runtime, owner, enqueue_update(repo, owner))
+    assert summary["automatic_retries"] == 1 and summary["recovered_journals"] == int(recover)
+    assert len(trackers) == 2 and all(t.closed for t in trackers)
+    assert summary["result"] == ("success" if recover else "failed")
+    if not recover:
+        failure = summary["failures"][0]
+        assert failure["diagnostic_code"] == diagnostic.value and failure["retry_count"] == 1
+        assert failure["failure_stage"] == Timeout.stage
+    with repo.connection() as conn:
+        assert [tuple(row) for row in conn.execute("SELECT success,manuscripts_found FROM query_logs")] == [
+            (int(recover), int(recover))
+        ]
+        assert conn.execute("SELECT count(*) FROM manuscript_records").fetchone()[0] == int(recover)
+
+
 def test_tracking_contract_error_is_terminal_and_carries_diagnostic(tmp_path):
     repo, secrets, alice, _ = setup(tmp_path)
     config_id = config(repo, secrets, alice, "Layout Journal")
@@ -296,12 +345,23 @@ def test_tracking_does_not_retry_auth_failure_or_persist_payload(tmp_path):
     assert summary["journal_results"][0]["error_message"] == ""
 
 
-def test_tracking_worker_default_is_two_and_configuration_is_bounded(monkeypatch, tmp_path):
+def test_tracking_worker_capacity_matches_selected_engine(monkeypatch, tmp_path):
     repo, secrets, _, _ = setup(tmp_path)
     monkeypatch.delenv("MANUSCRIPT_DESK_MAX_BROWSER_WORKERS", raising=False)
+    monkeypatch.delenv("MANUSCRIPT_DESK_BROWSER_ENGINE", raising=False)
+    assert TrackingService(repo, secrets).max_workers == 6
+    monkeypatch.setenv("MANUSCRIPT_DESK_MAX_BROWSER_WORKERS", "10")
+    assert TrackingService(repo, secrets).max_workers == 10
+    monkeypatch.setenv("MANUSCRIPT_DESK_MAX_BROWSER_WORKERS", "12")
+    service = TrackingService(repo, secrets)
+    assert service.max_workers == 12 and service.pool.limit == 6
+    monkeypatch.setenv("MANUSCRIPT_DESK_MAX_BROWSER_WORKERS", "3")
+    assert TrackingService(repo, secrets).max_workers == 3
+    monkeypatch.setenv("MANUSCRIPT_DESK_BROWSER_ENGINE", "selenium")
+    monkeypatch.delenv("MANUSCRIPT_DESK_MAX_BROWSER_WORKERS")
     assert TrackingService(repo, secrets).max_workers == 2
     monkeypatch.setenv("MANUSCRIPT_DESK_MAX_BROWSER_WORKERS", "99")
-    assert TrackingService(repo, secrets).max_workers == 10
+    assert TrackingService(repo, secrets).max_workers == 12
     assert TrackingService(repo, secrets, max_workers=0).max_workers == 1
 
 
@@ -877,7 +937,7 @@ def test_digest_html_marks_only_unread_statuses(monkeypatch, tmp_path):
     assert summary["item_count"] == 2
     assert summary["new_status_count"] == 1
     message = RecordingSMTP.messages[-1]
-    assert message["Subject"] == "Manuscript Desk · 1/2 篇新状态"
+    assert message["Subject"] == "Manuscript Desk · 2 篇稿件，1 篇有新状态"
     plain = message.get_body(preferencelist=("plain",)).get_content()
     rich = message.get_body(preferencelist=("html",)).get_content()
     assert "标记为已读" in plain and "链接有效期为一周" in plain
@@ -1017,7 +1077,7 @@ def test_digest_without_unread_status_has_no_mark_read_link(monkeypatch, tmp_pat
 
     assert status == "success" and summary["new_status_count"] == 0
     message = RecordingSMTP.messages[-1]
-    assert message["Subject"] == "Manuscript Desk · 0/1 篇新状态"
+    assert message["Subject"] == "Manuscript Desk · 1 篇稿件，暂无新状态"
     assert "标记为已读" not in message.get_body(preferencelist=("plain",)).get_content()
     assert "标记为已读" not in message.get_body(preferencelist=("html",)).get_content()
     with repo.connection() as conn:
@@ -1289,8 +1349,9 @@ def test_scheduler_reports_actual_runtime_lifecycle(tmp_path):
 
 def test_live_append_overlap_and_global_browser_limit(tmp_path):
     repo, store, alice, bob = setup(tmp_path)
-    a, b, c, d = [config(repo, store, alice, n) for n in "ABCD"]
-    other = config(repo, store, bob, "A")
+    a = config(repo, store, alice, "A")
+    b, c, d = [config(repo, store, alice, n, "editorial_manager") for n in "BCD"]
+    other = config(repo, store, bob, "A", "editorial_manager")
     gates = {i: threading.Event() for i in [a, b, c, d, other]}
     calls = []
 
@@ -1348,9 +1409,11 @@ def test_live_append_overlap_and_global_browser_limit(tmp_path):
     assert enqueue_update(repo, alice, [a])["created"]
 
 
-def test_ten_browser_slots_and_racing_submissions(tmp_path):
+def test_provider_limits_and_racing_submissions(tmp_path, monkeypatch):
+    monkeypatch.setitem(PROVIDERS, "scholarone", replace(PROVIDERS["scholarone"], parallel=1, gap=0))
+    monkeypatch.setitem(PROVIDERS, "editorial_manager", replace(PROVIDERS["editorial_manager"], parallel=2))
     repo, store, owner, _ = setup(tmp_path)
-    ids = [config(repo, store, owner, str(i)) for i in range(12)]
+    ids = [config(repo, store, owner, str(i), "scholarone" if i < 8 else "editorial_manager") for i in range(12)]
     with ThreadPoolExecutor(max_workers=8) as pool:
         enqueues = list(pool.map(lambda i: enqueue_update(repo, owner, [ids[i], ids[(i + 1) % 12]]), range(12)))
     assert sum(r["added"] for r in enqueues) == 12 and sum(r["created"] for r in enqueues) == 1
@@ -1367,9 +1430,11 @@ def test_ten_browser_slots_and_racing_submissions(tmp_path):
     runtime.tracking = TrackingService(repo, store, max_workers=10, provider_factory=lambda *_: Slow())
     try:
         runtime.start()
-        wait_until(lambda: len(calls) == 10)
+        wait_until(lambda: len(calls) == 3)
+        assert len(set(calls) & set(ids[:8])) == 1
+        assert len(set(calls) & set(ids[8:])) == 2
         queue = repo.active_update_request(owner)["queue"]
-        assert [j["state"] for j in queue].count("queued") == 2
+        assert [j["state"] for j in queue].count("queued") == 9
         assert enqueue_update(repo, owner)["reused"] == 12
         gate.set()
         wait_until(lambda: not repo.active_update_request(owner))
@@ -1427,7 +1492,8 @@ def test_enqueue_racing_with_seal_is_never_lost(tmp_path):
     assert repo.active_update_request(owner)["queue"][-1]["journal_config_id"] == b
 
 
-def test_scheduled_update_extends_manual_and_email_waits_for_recovery(tmp_path):
+def test_scheduled_update_extends_manual_and_email_waits_for_recovery(tmp_path, monkeypatch):
+    monkeypatch.setitem(PROVIDERS, "scholarone", replace(PROVIDERS["scholarone"], gap=1))
     repo, store, owner, _ = setup(tmp_path)
     a, b = [config(repo, store, owner, n) for n in "AB"]
     update = repo.save_automation_job(owner, {"kind": "update", "name": "Update", "cron_expression": "0 6 * * *"})
@@ -1458,3 +1524,272 @@ def test_scheduled_update_extends_manual_and_email_waits_for_recovery(tmp_path):
         assert sent == [True]
     finally:
         runtime.stop()
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "provider_login_verification",
+        "provider_access_denied",
+        "provider_rate_limited",
+        "provider_entry_denied",
+        "provider_login_denied",
+    ],
+)
+def test_failure_does_not_pause_other_journals_or_later_batches(tmp_path, monkeypatch, code):
+    monkeypatch.setitem(PROVIDERS, "scholarone", replace(PROVIDERS["scholarone"], gap=0))
+    repo, store, alice, bob = setup(tmp_path)
+    a = config(repo, store, alice, "A")
+    b = config(repo, store, alice, "B", username=" SAME@example.test ")
+    other = config(repo, store, alice, "C", username="other@example.test")
+    em = config(repo, store, alice, "D", "editorial_manager")
+    foreign = config(repo, store, bob, "E")
+    calls = []
+    reads = []
+    read = store.read
+
+    def read_secret(ref):
+        reads.append(ref)
+        return read(ref)
+
+    monkeypatch.setattr(store, "read", read_secret)
+
+    class Restricted(FakeProvider):
+        def fetch(self, cfg, credentials):
+            i = cfg["id"]
+            calls.append(i)
+            if i == a and calls.count(a) == 1:
+                raise ProviderLoginError(code)
+            return [{"original_id": str(i), "manuscript_id": str(i)}]
+
+    def runtime():
+        service = AutomationRuntime(repo, store, "https://example.test")
+        service.tracking.provider_factory = lambda *_: Restricted()
+        return service
+
+    with repo.connection() as conn:
+        conn.execute("INSERT INTO rate_limit_events(action,subject_hash) VALUES('scholarone_login_pause','legacy')")
+    summary = run_batch(runtime(), alice, enqueue_update(repo, alice))
+    assert summary["result"] == "partial" and summary["successful_journals"] == 3
+    assert not summary.get("paused_journals") and summary["failed_journals"] == 1
+    assert summary["attempted_journals"] == 4 and summary["automatic_retries"] == 0
+    assert summary["failures"][0]["diagnostic_code"] == code
+    assert sorted(calls) == [a, b, other, em] and len(reads) == 4
+    run = repo.list_automation_runs(alice)[0]
+    assert [t["config_id"] for t in run["retry_targets"]] == [a]
+    assert not any(t in str(run) for t in ("same@example.test", "test-password", "failed_config_ids"))
+    with pytest.raises(LookupError):
+        repo.retry_failed_update(bob, run["run_id"], [a])
+    assert run_batch(runtime(), alice, repo.retry_failed_update(alice, run["run_id"], [a]))["successful_journals"] == 1
+    assert calls[-1] == a and len(calls) == 5
+    assert run_batch(runtime(), bob, enqueue_update(repo, bob))["result"] == "success" and calls[-1] == foreign
+    with repo.connection() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM query_logs WHERE owner_user_id=?", (alice,)).fetchone()[0] == 5
+        assert (
+            conn.execute("SELECT COUNT(*) FROM rate_limit_events WHERE action='scholarone_login_pause'").fetchone()[0]
+            == 1
+        )
+
+
+def test_login_rejection_does_not_pause_next_journal(tmp_path, monkeypatch):
+    monkeypatch.setitem(PROVIDERS, "scholarone", replace(PROVIDERS["scholarone"], gap=0, parallel=1))
+    repo, store, owner, _ = setup(tmp_path)
+    ids = [config(repo, store, owner, n) for n in "AB"]
+    calls = []
+
+    class Rejected(FakeProvider):
+        def fetch(self, cfg, credentials):
+            calls.append(cfg["id"])
+            raise ProviderLoginError(TrackingDiagnosticCode.PROVIDER_LOGIN_REJECTED)
+
+    service = AutomationRuntime(repo, store, "https://example.test")
+    service.tracking.provider_factory = lambda *_: Rejected()
+    summary = run_batch(service, owner, enqueue_update(repo, owner))
+    assert calls == ids and summary["failed_journals"] == 2 and summary["automatic_retries"] == 0
+
+
+@pytest.mark.parametrize("provider,delay", [("scholarone", (3, 5)), ("editorial_manager", (5, 10))])
+def test_stop_interrupts_transient_backoff(tmp_path, monkeypatch, provider, delay):
+    from manuscript_desk.browser_pool import PoolStopped
+
+    repo, store, owner, _ = setup(tmp_path)
+    config(repo, store, owner, "A", provider)
+    service = TrackingService(repo, store)
+    delays = []
+
+    class Timeout(FakeProvider):
+        def fetch(self, cfg, credentials):
+            raise BrowserTimeoutError()
+
+    service.provider_factory = lambda *_: Timeout()
+
+    def stop_on_retry(low, high):
+        delays.append((low, high))
+        service.close()
+        return low
+
+    monkeypatch.setattr("manuscript_desk.tracking_service.random.uniform", stop_on_retry)
+    with pytest.raises(PoolStopped):
+        service.track_journals(TenantRunContext(owner, owner))
+    assert delays == [delay]
+
+
+def test_changes_only_digest_legacy_whitespace_real_change_and_ack(tmp_path, monkeypatch):
+    from bs4 import BeautifulSoup
+
+    from manuscript_desk.repository import manuscript_fingerprint
+
+    repo, store, owner, other = setup(tmp_path)
+    journal = config(repo, store, owner, "Journal")
+    repo.save_user_smtp(
+        owner,
+        dict(
+            host="smtp.example.test",
+            port=465,
+            security_mode="ssl",
+            sender_address="demo@example.test",
+            credential_ref=store.write(str(owner), "smtp", "synthetic"),
+        ),
+    )
+    runtime = AutomationRuntime(repo, store, "https://desk.example.test")
+    monkeypatch.setattr(RecordingSMTP, "messages", [])
+    monkeypatch.setattr("manuscript_desk.automation_runtime.smtplib.SMTP_SSL", RecordingSMTP)
+
+    def snapshot(key, n, detail="Awaiting Review", raw="Editor: Example\nAwaiting Review", version=1):
+        repo.save_manuscript(
+            owner,
+            journal,
+            dict(
+                original_id=key,
+                manuscript_id=key if version == 1 else key + ".R1",
+                version_number=version,
+                title="Demo " + key,
+                status="Under Review",
+                detailed_status=detail,
+                status_text=raw,
+                recorded_at=f"2026-01-0{n} 01:00:00",
+            ),
+        )
+
+    for key in "ABCDE":
+        snapshot(key, 1)
+        if key != "E":
+            repo.acknowledge(owner, key)
+    job = repo.save_automation_job(
+        owner,
+        dict(
+            name="Morning",
+            kind="email",
+            cron_expression="30 6 * * *",
+            payload=dict(manuscript_scope="working", delivery_policy="changes_only"),
+            recipients=["demo@example.test"],
+        ),
+    )
+
+    def run():
+        with repo.connection() as conn:
+            run_id = conn.execute(
+                "INSERT INTO automation_job_runs(owner_user_id,job_id,status) VALUES(?,?,'running')", (owner, job)
+            ).lastrowid
+        return runtime._run_email(owner, job, run_id)
+
+    assert run()[0] == "no_changes"
+    items = repo.email_items(owner, "working")
+    with repo.connection() as conn:
+        for item in items:
+            assert (
+                conn.execute(
+                    "UPDATE automation_email_manuscript_state SET state_fingerprint=? WHERE owner_user_id=? AND job_id=? AND original_id=?",
+                    (manuscript_fingerprint(item), owner, job, item["original_id"]),
+                ).rowcount
+                == 1
+            )
+    for key in "ABCDE":
+        snapshot(key, 2, raw="Editor: Example\t  Awaiting Review")
+    assert run()[0] == "no_changes" and not RecordingSMTP.messages
+    with repo.connection() as conn:
+        assert conn.execute("SELECT count(*) FROM automation_email_deliveries").fetchone()[0] == 0
+    for key in "ABCD":
+        snapshot(key, 3, "Awaiting Decision")
+    repo.acknowledge(owner, "C")
+    snapshot("E", 3, raw="Different editor\nAwaiting Review")
+    snapshot("F", 3)
+    with monkeypatch.context() as fail:
+
+        def fail_smtp(*args):
+            raise OSError("synthetic")
+
+        fail.setattr(runtime, "_send_digest", fail_smtp)
+        with pytest.raises(RuntimeError, match="email_delivery_failed"):
+            run()
+    result, summary = run()
+    assert result == "success" and summary["new_status_count"] == summary["item_count"] == 4
+    assert run()[0] == "no_changes" and len(RecordingSMTP.messages) == 1
+    msg = RecordingSMTP.messages[0]
+    body = BeautifulSoup(msg.get_body(preferencelist=("html",)).get_content(), "html.parser")
+    link = body.find("a", string=lambda s: s and "标记为已读" in s)["href"]
+    assert link.startswith("https://desk.example.test/starred/email-ack#token=")
+    assert all(("Demo " + key in body.text) == (key in "ABDF") for key in "ABCDEF")
+    raw = link.split("#token=")[1]
+    snapshot("A", 4, "Awaiting Decision", raw="Presentation only")
+    snapshot("B", 4, "Decision Pending")
+    snapshot("D", 4, "Awaiting Decision", version=2)
+    assert repo.consume_ack_token(other, raw) is None
+    assert repo.consume_ack_token(owner, raw) == {"acknowledged": 2, "skipped_newer": 2}
+    assert repo.consume_ack_token(owner, raw) is None
+    assert repo.changed_status_ids(owner) == {"B", "D", "E"}
+    assert run()[1]["item_count"] == 2
+    assert run()[0] == "no_changes"
+
+
+def test_legacy_ack_still_matches_layout_but_not_a_new_state(tmp_path):
+    from manuscript_desk.repository import manuscript_fingerprint
+
+    repo, store, owner, _ = setup(tmp_path)
+    journal = config(repo, store, owner, "Demo")
+    job = repo.save_automation_job(owner, dict(kind="email", name="Daily", cron_expression="30 6 * * *"))
+    for key in "AB":
+        repo.save_manuscript(
+            owner,
+            journal,
+            dict(
+                original_id=key,
+                manuscript_id=key,
+                status="Under Review",
+                detailed_status="Pending",
+                status_text="Editor\nPending",
+                recorded_at="2026-01-01 00:00:00",
+            ),
+        )
+    items = repo.email_items(owner)
+    raw = "synthetic-legacy-link"
+    delivery = repo.create_email_delivery(
+        owner,
+        job,
+        items,
+        "<synthetic@example.test>",
+        hashlib.sha256(raw.encode()).hexdigest(),
+        (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+    )
+    with repo.connection() as conn:
+        for item in items:
+            conn.execute(
+                "UPDATE automation_email_delivery_items SET delivered_fingerprint=? WHERE delivery_id=? AND original_id=?",
+                (manuscript_fingerprint(item), delivery, item["original_id"]),
+            )
+    repo.mark_email_delivery(owner, delivery, "sent")
+    for key in "AB":
+        repo.save_manuscript(
+            owner,
+            journal,
+            dict(
+                original_id=key,
+                manuscript_id=key,
+                status="Under Review",
+                detailed_status="Pending" if key == "A" else "New state",
+                status_text="Editor  Pending",
+                recorded_at="2026-01-02 00:00:00",
+            ),
+        )
+    assert repo.consume_ack_token(owner, raw) == {"acknowledged": 1, "skipped_newer": 1}
+    assert repo.changed_status_ids(owner) == {"B"}

@@ -6,12 +6,13 @@ from typing import Any
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from . import APP_SCHEMA_VERSION
 from .account_mail import AccountMailer
 from .accounts import AccountService, InvitationConflict
 from .captcha import CaptchaService
+from .credentials import resolve_tenant_credentials
 from .repository import Repository
 from .schema import assert_schema, connect
 from .security import (
@@ -49,6 +50,11 @@ class LoginRequest(BaseModel):
     identifier: str | None = None
     email: str | None = None
     password: str
+
+
+class JournalPasswordCheck(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    current_password: SecretStr = Field(min_length=1, max_length=1024)
 
 
 class PasswordResetRequest(CodeRequest):
@@ -158,6 +164,10 @@ def create_app(
             response.headers["Content-Security-Policy"] = (
                 "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
             )
+        elif request.url.path == "/config":
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+            )
         else:
             response.headers["Content-Security-Policy"] = (
                 "default-src 'self'; img-src 'self' data:; "
@@ -167,6 +177,7 @@ def create_app(
                 "frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
             )
         if request.url.path.startswith("/api/auth") or request.url.path in {
+            "/config",
             "/starred",
             "/update_starred",
             "/renew_starred",
@@ -246,6 +257,60 @@ def create_app(
             SESSION_COOKIE, raw_token, secure=cookie_secure, httponly=True, samesite="lax", path="/", max_age=7 * 86400
         )
         return response
+
+    @app.post("/api/auth/journal-configs/{config_id}/reveal")
+    def reveal_journal_password(
+        config_id: int, data: JournalPasswordCheck, request: Request, session: dict = Depends(require_csrf)
+    ):
+        # This is the only response allowed to contain a saved journal password.
+        # /api/auth enforces no-store on successes and failures alike.
+        owner = session["user_id"]
+
+        def audit(outcome: str):
+            repository.audit("journal_password_reveal", outcome, actor_user_id=owner, metadata={"config_id": config_id})
+
+        if session["is_admin"] or request.headers.get("sec-fetch-site", "same-origin") != "same-origin":
+            audit("denied")
+            raise generic_error(403)
+        if not 0 < config_id < 2**63:
+            raise generic_error(404)
+        try:
+            accounts.check_rate_limit("journal_reveal_user", str(owner), 5, 900)
+            accounts.check_rate_limit("journal_reveal_ip", client_ip(request), 30, 900)
+        except PermissionError:
+            audit("rate_limited")
+            raise generic_error(429) from None
+
+        user = repository.get_user(owner)
+        if not user or not user["is_active"] or user["is_admin"]:
+            raise generic_error(403)
+        if not verify_password(
+            data.current_password.get_secret_value(), user["password_hash"], user["password_scheme"]
+        ).valid:
+            audit("failure")
+            raise HTTPException(status_code=403, detail="Manuscript Desk 登录密码不正确。")
+        # Argon2 can take long enough for a concurrent logout or password reset.
+        current = repository.get_active_session(request.state.session_token, touch=False)
+        if not current or current["is_admin"] or current["user_id"] != owner:
+            audit("denied")
+            raise generic_error(401)
+        with repository.connection() as conn:
+            config = conn.execute(
+                "SELECT username,credential_ref FROM journal_configs WHERE id=? AND owner_user_id=?",
+                (config_id, owner),
+            ).fetchone()
+        if not config:
+            audit("denied")
+            raise generic_error(404)
+        try:
+            if secret_store is None:
+                raise LookupError()
+            credentials = resolve_tenant_credentials(dict(config), owner, secret_store)
+        except (LookupError, OSError, RuntimeError, ValueError):
+            audit("unavailable")
+            raise generic_error(503) from None
+        audit("success")
+        return JSONResponse({"password": credentials.password})
 
     @app.get("/api/auth/me")
     async def me(session: dict = Depends(current_session)):

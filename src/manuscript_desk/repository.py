@@ -8,12 +8,34 @@ from typing import Any
 
 from . import update_queue
 from .automation_summaries import project_automation_summary
+from .browser_engines import ENGINES, MAX_WORKERS, PROVIDERS, browser_policy, resolve_engine, validate_choice
 from .schema import assert_schema, connect
 from .security import normalize_email, normalize_username, token_hash
 from .submission_dates import annotate_submission_date, parse_submission_date, submission_order_key
 from .timezones import DEFAULT_TIMEZONE, validate_timezone
 from .tracking_models import unique_manuscript_snapshots
-from .tracking_policy import is_transferred, status_pair
+from .tracking_policy import is_scholarone_draft, is_transferred, status_pair
+
+
+def journal_tags(values: object) -> list[str]:
+    if not isinstance(values, list) or len(values) > 20:
+        raise ValueError("invalid tag list")
+    labels = {}
+    for value in values:
+        if not isinstance(value, str):
+            raise ValueError("invalid tag")
+        label = " ".join(value.split())
+        if not label or len(label) > 32 or not label.isprintable() or any(c in label for c in ",，;；"):
+            raise ValueError("invalid tag")
+        labels.setdefault(label, label)
+    return list(labels.values())
+
+
+def tagged_rows(rows) -> list[dict]:
+    items = [dict(row) for row in rows]
+    for item in items:
+        item["tags"] = json.loads(item.pop("tags_json"))
+    return items
 
 
 def require_owner(owner_user_id: int) -> int:
@@ -25,6 +47,7 @@ def require_owner(owner_user_id: int) -> int:
 def _safe_tracking_error(value: object) -> str:
     allowed = {
         "browser_start_failed": "browser_start_failed",
+        "browser_tab_crashed": "browser_tab_crashed",
         "browser_timeout": "browser_timeout",
         "credentials_unavailable": "credentials_unavailable",
         "empty_result_anomaly": "empty_result_anomaly",
@@ -135,6 +158,74 @@ class Repository:
                 (password_hash, scheme, user_id),
             )
             return result.rowcount == 1
+
+    def browser_settings(self, *, connection=None):
+        with nullcontext(connection) if connection is not None else self.connection() as conn:
+            raw = conn.execute("SELECT browser_policy_json FROM app_settings WHERE singleton=1").fetchone()[0]
+            return browser_policy(json.loads(raw))
+
+    def update_policy(self, owner: int, ceiling: int, *, connection=None) -> dict:
+        """Resolve personal limits separately from the shared provider rules."""
+        with nullcontext(connection) if connection is not None else self.connection() as conn:
+            policy = self.browser_settings(connection=conn)
+            row = conn.execute("SELECT update_limits_json FROM users WHERE id=?", (require_owner(owner),)).fetchone()
+        if row is None:
+            raise LookupError("user not found")
+        saved = json.loads(row[0])
+        rules = policy["providers"]
+        ceiling = min(ceiling, policy["total"])
+        caps = {name: min(ceiling, rule["parallel"]) for name, rule in rules.items()}
+        caps["total"] = min(ceiling, sum(caps.values()))
+        # Admin changes can lower the ceiling after a preference was saved.
+        selected = {key: min(saved[key], maximum) for key, maximum in caps.items() if key in saved}
+        defaults = {name: min(caps[name], rule["default_parallel"]) for name, rule in rules.items()}
+        limits = {name: selected.get(name, defaults[name]) for name in rules}
+        total = min(selected.get("total", caps["total"]), sum(limits.values()))
+        for name, rule in rules.items():
+            rule["system_total"] = ceiling
+            rule["owner_parallel"] = min(total, limits[name])
+            rule["owner_total"] = total
+        return dict(policy, ceilings=caps, defaults=defaults, preferences=selected, max_workers=total)
+
+    def set_update_limits(self, owner: int, limits: dict, ceiling: int) -> None:
+        with self.connection(immediate=True) as conn:
+            caps = self.update_policy(owner, ceiling, connection=conn)["ceilings"]
+            if not isinstance(limits, dict) or any(
+                key not in caps or type(value) is not int or not 1 <= value <= caps[key]
+                for key, value in limits.items()
+            ):
+                raise ValueError("invalid personal limits")
+            updated = conn.execute(
+                "UPDATE users SET update_limits_json=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND is_active=1 AND is_admin=0",
+                (json.dumps(limits, sort_keys=True), owner),
+            )
+            if updated.rowcount != 1:
+                raise PermissionError("active tenant required")
+            self._audit_in_connection(conn, owner, "set_update_limits", limits)
+
+    def set_browser_settings(self, admin, default, providers, *, total=MAX_WORKERS):
+        if (
+            not isinstance(providers, dict)
+            or set(providers) != set(PROVIDERS)
+            or any(
+                not isinstance(row, dict)
+                or set(row) not in ({"engine", "parallel", "gap"}, {"engine", "parallel", "gap", "default_parallel"})
+                for row in providers.values()
+            )
+        ):
+            raise ValueError("invalid provider settings")
+        data = {"default": default, "providers": providers, "total": total}
+        browser_policy(data)
+        with self.connection(immediate=True) as conn:
+            if not conn.execute(
+                "SELECT 1 FROM users WHERE id=? AND is_admin=1 AND is_active=1", (require_owner(admin),)
+            ).fetchone():
+                raise PermissionError("active administrator required")
+            conn.execute(
+                "UPDATE app_settings SET browser_policy_json=?,updated_by_user_id=?,updated_at=CURRENT_TIMESTAMP WHERE singleton=1",
+                (json.dumps(data, separators=(",", ":")), admin),
+            )
+            self._audit_in_connection(conn, admin, "set_browser_engines", data)
 
     def registration_enabled(self) -> bool:
         with self.connection() as conn:
@@ -280,8 +371,8 @@ class Repository:
         with self.connection() as conn:
             cursor = conn.execute(
                 """INSERT INTO journal_configs
-                   (owner_user_id,journal_name,journal_url,short_name,description,username,provider,site_key,credential_ref,enabled)
-                   VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                   (owner_user_id,journal_name,journal_url,short_name,description,username,provider,site_key,credential_ref,enabled,browser_engine,tags_json)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     owner_user_id,
                     data["journal_name"].strip(),
@@ -293,6 +384,8 @@ class Repository:
                     data.get("site_key", "").strip(),
                     data.get("credential_ref"),
                     int(data.get("enabled", True)),
+                    validate_choice(data.get("provider", "scholarone").strip(), data.get("browser_engine", "")),
+                    json.dumps(journal_tags(data.get("tags", []))),
                 ),
             )
             return cursor.lastrowid
@@ -315,7 +408,7 @@ class Repository:
                        SELECT journal_config_id, MAX(id) AS log_id FROM query_logs
                        WHERE owner_user_id=? GROUP BY journal_config_id
                    )
-                   SELECT j.id,j.journal_name,j.short_name,j.provider,j.enabled,
+                   SELECT j.id,j.journal_name,j.short_name,j.provider,j.enabled,j.tags_json,
                           q.query_time,q.success,q.manuscripts_found
                    FROM journal_configs j
                    LEFT JOIN latest ON latest.journal_config_id=j.id
@@ -323,13 +416,13 @@ class Repository:
                    WHERE j.owner_user_id=? ORDER BY j.enabled DESC,j.journal_name,j.id""",
                 (owner_user_id, owner_user_id),
             )
-            return [dict(row) for row in rows]
+            return tagged_rows(rows)
 
     def list_journal_configs_for_browser(self, owner_user_id: int, enabled_only: bool = False) -> list[dict]:
         """Return only fields safe and useful in tenant browser responses."""
         require_owner(owner_user_id)
-        sql = """SELECT id,journal_name,journal_url,short_name,description,
-                        username,provider,site_key,enabled,
+        sql = """SELECT id,journal_name,journal_url,short_name,description,tags_json,
+                        username,provider,site_key,enabled,browser_engine,
                         CASE WHEN credential_ref IS NOT NULL AND credential_ref<>''
                              THEN 1 ELSE 0 END AS credential_configured
                  FROM journal_configs WHERE owner_user_id=?"""
@@ -337,19 +430,27 @@ class Repository:
             sql += " AND enabled=1"
         sql += " ORDER BY journal_name"
         with self.connection() as conn:
-            items = [dict(row) for row in conn.execute(sql, (owner_user_id,))]
+            items = tagged_rows(conn.execute(sql, (owner_user_id,)))
+            policy = self.browser_settings(connection=conn)
         for item in items:
+            item["effective_engine"] = resolve_engine(item, policy)
             item["enabled"] = bool(item["enabled"])
             item["credential_configured"] = bool(item["credential_configured"])
         return items
 
     def update_journal_config(self, owner_user_id: int, config_id: int, data: dict[str, Any]) -> bool:
         require_owner(owner_user_id)
-        with self.connection() as conn:
+        with self.connection(immediate=True) as conn:
+            previous = conn.execute(
+                "SELECT browser_engine FROM journal_configs WHERE owner_user_id=? AND id=?", (owner_user_id, config_id)
+            ).fetchone()
+            if not previous:
+                return False
+            choice = validate_choice(data.get("provider", "scholarone"), data.get("browser_engine", previous[0]))
             result = conn.execute(
                 """UPDATE journal_configs
                    SET journal_name=?,journal_url=?,short_name=?,description=?,
-                       username=?,provider=?,site_key=?,enabled=?,updated_at=CURRENT_TIMESTAMP
+                       username=?,provider=?,site_key=?,enabled=?,browser_engine=?,tags_json=COALESCE(?,tags_json),updated_at=CURRENT_TIMESTAMP
                    WHERE id=? AND owner_user_id=?""",
                 (
                     data["journal_name"],
@@ -360,6 +461,8 @@ class Repository:
                     data.get("provider", "scholarone"),
                     data.get("site_key", ""),
                     int(data.get("enabled", True)),
+                    choice,
+                    json.dumps(journal_tags(data["tags"])) if "tags" in data else None,
                     config_id,
                     owner_user_id,
                 ),
@@ -370,11 +473,15 @@ class Repository:
         require_owner(owner_user_id)
         with self.connection() as conn:
             owned = conn.execute(
-                "SELECT 1 FROM journal_configs WHERE id=? AND owner_user_id=?",
+                "SELECT provider FROM journal_configs WHERE id=? AND owner_user_id=?",
                 (journal_config_id, owner_user_id),
             ).fetchone()
             if not owned:
                 raise LookupError("journal configuration not found")
+            if owned["provider"] == "scholarone" and is_scholarone_draft(
+                record["manuscript_id"], record.get("status", "")
+            ):
+                raise ValueError("unsubmitted draft is not a manuscript")
             cursor = conn.execute(
                 """INSERT INTO manuscript_records
                    (owner_user_id,journal_config_id,original_id,manuscript_id,title,journal,
@@ -418,14 +525,11 @@ class Repository:
     ) -> int:
         require_owner(owner_user_id)
         outcome = str(result.get("outcome") or ("complete" if result.get("success") else "failed"))
-        if outcome not in {"complete", "verified_empty", "anomalous_empty", "failed"}:
+        if outcome not in {"complete", "verified_empty", "anomalous_empty", "failed", "primary_only"}:
             raise ValueError("invalid tracking outcome")
         manuscripts = list(result.get("manuscripts") or [])
-        if not manuscripts and outcome == "complete":
-            outcome = "anomalous_empty"
         if outcome in {"anomalous_empty", "failed"}:
             manuscripts = []
-        manuscripts = unique_manuscript_snapshots(manuscripts)
 
         with nullcontext(connection) if connection is not None else self.connection(immediate=True) as conn:
             config = conn.execute(
@@ -434,6 +538,21 @@ class Repository:
             ).fetchone()
             if not config:
                 raise LookupError("journal configuration not found")
+            manuscripts = unique_manuscript_snapshots(manuscripts, provider=config["provider"])
+            if outcome == "primary_only" and (
+                config["provider"] != "scholarone"
+                or result.get("success")
+                or not manuscripts
+                or any(
+                    m.get("author_role") != "primary"
+                    or m.get("provider") != "scholarone"
+                    or m.get("journal_config_id") != journal_config_id
+                    for m in manuscripts
+                )
+            ):
+                raise ValueError("invalid partial journal result")
+            if not manuscripts and outcome == "complete":
+                outcome = "anomalous_empty"
             for record in manuscripts:
                 conn.execute(
                     """INSERT INTO manuscript_records
@@ -1070,10 +1189,12 @@ class Repository:
             )
         return hidden
 
-    def changed_status_ids(self, owner_user_id: int, items: list[dict] | None = None) -> set[str]:
+    def changed_status_ids(self, owner_user_id: int, items: list[dict] | None = None, *, connection=None) -> set[str]:
         require_owner(owner_user_id)
-        current_items = items if items is not None else self._latest_submission_rows(owner_user_id)
-        with self.connection() as conn:
+        current_items = (
+            items if items is not None else self._latest_submission_rows(owner_user_id, connection=connection)
+        )
+        with nullcontext(connection) if connection is not None else self.connection() as conn:
             acknowledgements = {
                 row["original_id"]: status_pair(row["ack_status"], row["ack_detailed_status"])
                 for row in conn.execute(
@@ -1199,6 +1320,31 @@ class Repository:
             reverse=True,
         )
         return cards
+
+    def visible_changed_count(self, owner_user_id: int) -> int:
+        """Count the rows in the changed view without loading titles or status timelines."""
+        require_owner(owner_user_id)
+        with self.connection() as conn:
+            conn.execute("BEGIN")
+            rows = conn.execute(
+                """SELECT latest.original_id,latest.status,latest.detailed_status,j.id AS journey_id
+                   FROM (SELECT DISTINCT original_id FROM manuscript_records WHERE owner_user_id=?) ids
+                   JOIN manuscript_records latest ON latest.id=(
+                       SELECT m.id FROM manuscript_records m
+                       WHERE m.owner_user_id=? AND m.original_id=ids.original_id
+                       ORDER BY m.version_number DESC,m.id DESC LIMIT 1)
+                   LEFT JOIN manuscript_hides h ON h.owner_user_id=latest.owner_user_id AND h.original_id=latest.original_id
+                   LEFT JOIN submission_journey_members member ON member.owner_user_id=latest.owner_user_id
+                       AND member.original_id=latest.original_id
+                   LEFT JOIN submission_journeys j ON j.owner_user_id=member.owner_user_id AND j.id=member.journey_id
+                   WHERE h.original_id IS NULL AND j.hidden_at IS NULL""",
+                (owner_user_id, owner_user_id),
+            )
+            items = [dict(row) for row in rows]
+            for item in items:
+                item["status"], item["detailed_status"] = status_pair(item["status"], item["detailed_status"])
+            changed = self.changed_status_ids(owner_user_id, items, connection=conn)
+            return len({item["journey_id"] or item["original_id"] for item in items if item["original_id"] in changed})
 
     @staticmethod
     def is_ongoing_card(card: dict[str, Any]) -> bool:
@@ -1433,6 +1579,10 @@ class Repository:
                     "INSERT INTO automation_jobs(owner_user_id,name,kind,cron_expression,timezone,enabled,payload_json) VALUES(?,?,?,?,?,?,?)",
                     (owner_user_id,) + values,
                 ).lastrowid
+                if kind == "email" and payload.get("delivery_policy") == "changes_only":
+                    # Capture the current scope at creation, not at first delivery.
+                    items = self.email_items(owner_user_id, payload.get("manuscript_scope", "all"), connection=conn)
+                    self.save_digest_state(conn, owner_user_id, job_id, items)
             else:
                 result = conn.execute(
                     "UPDATE automation_jobs SET name=?,kind=?,cron_expression=?,timezone=?,enabled=?,payload_json=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND owner_user_id=?",
@@ -1854,6 +2004,8 @@ class Repository:
         ):
             return []
         failed = raw.get("failed_journals")
+        if type(failed) is int and type(raw.get("paused_journals")) is int:
+            failed += raw["paused_journals"]
         if type(failed) is not int or failed <= 0:
             return []
         ids = raw.get("failed_config_ids")
@@ -1932,6 +2084,35 @@ class Repository:
                 {"update_scope": "failed", "journal_config_ids": ids},
             )
 
+    @staticmethod
+    def _journal_timings(payload, names):
+        # Read the dispatch snapshot, never infer an old engine from today's settings.
+        try:
+            rows = json.loads(payload).get("queue")
+        except (TypeError, ValueError, AttributeError):
+            return []
+        timings = []
+        for item in rows if isinstance(rows, list) else []:
+            if not isinstance(item, dict) or type(item.get("journal_config_id")) is not int:
+                continue
+            engine = item.get("engine")
+            state = item.get("state")
+            if not isinstance(engine, str) or engine not in ENGINES or state not in ("success", "failed"):
+                continue
+            try:
+                elapsed = datetime.fromisoformat(item["finished_at"]) - datetime.fromisoformat(item["started_at"])
+            except (KeyError, TypeError, ValueError, OverflowError):
+                continue
+            timings.append(
+                dict(
+                    name=names.get(item["journal_config_id"], "已移除期刊")[:100],
+                    engine=engine,
+                    state=state,
+                    seconds=round(max(0, elapsed.total_seconds()), 1),
+                )
+            )
+        return timings
+
     def list_automation_runs(
         self, owner_user_id: int, limit: int = 50, *, latest: bool = False
     ) -> list[dict[str, Any]]:
@@ -1939,7 +2120,7 @@ class Repository:
         safe_limit = max(1, min(int(limit), 100))
         with self.connection() as conn:
             rows = conn.execute(
-                """WITH ranked AS (SELECT r.id AS run_id,r.request_id,q.source,
+                """WITH ranked AS (SELECT r.id AS run_id,r.request_id,q.source,q.payload_json,
                           ROW_NUMBER() OVER (PARTITION BY COALESCE(q.kind,j.kind) ORDER BY r.id DESC) AS position,
                           COALESCE(q.kind,j.kind) AS kind,r.status,r.started_at,r.finished_at,
                           r.summary_json,j.name AS job_name
@@ -1952,6 +2133,12 @@ class Repository:
                 (owner_user_id, int(latest), safe_limit),
             ).fetchall()
             results = []
+            names = {
+                r[0]: r[1]
+                for r in conn.execute(
+                    "SELECT id,journal_name FROM journal_configs WHERE owner_user_id=?", (owner_user_id,)
+                )
+            }
             for row in rows:
                 try:
                     raw = json.loads(row["summary_json"] or "{}")
@@ -1961,6 +2148,9 @@ class Repository:
                 results.append(
                     {
                         "run_id": row["run_id"],
+                        "journal_timings": self._journal_timings(row["payload_json"], names)
+                        if row["kind"] == "update"
+                        else [],
                         "retry_targets": [
                             {"config_id": target["id"], "name": target["journal_name"]} for target in targets
                         ],
@@ -2201,6 +2391,7 @@ class Repository:
                     if row["state"] == "running":
                         row["state"] = "queued"
                         row.pop("started_at", None)
+                        row.pop("engine", None)
                 self._save_queue(conn, owner_user_id, request_id, payload)
                 # A restarted dispatcher resumes the original log and completed checkpoints.
                 prior = conn.execute(
@@ -2227,11 +2418,12 @@ class Repository:
             raise LookupError("update lease lost")
         return self._decode_run_payload(row[0], "update")
 
-    def dispatch_journal(self, owner, request_id, token, run_id, *, reserve=True):
+    def dispatch_journal(self, owner, request_id, token, run_id, *, reserve=True, admission=None, ceiling=MAX_WORKERS):
         """Reserve one journal or seal an exhausted queue under the same lock as enqueue."""
         with self.connection(immediate=True) as conn:
             payload = self._claimed_queue(conn, owner, request_id, token)
             queue = payload["queue"]
+            policy = self.update_policy(owner, ceiling, connection=conn) if reserve else None
             changed = False
             for row in queue:
                 if row["state"] != "queued":
@@ -2246,12 +2438,22 @@ class Repository:
                     row["state"] = "skipped"
                     changed = True
                     continue
-                row.update(state="running", started_at=datetime.now(timezone.utc).isoformat())
+                config = dict(config)
+                rule = policy["providers"].get(config["provider"])
+                if not rule:
+                    row["state"] = "skipped"
+                    changed = True
+                    continue
+                engine = resolve_engine(config, policy)
+                if admission and not admission(config["provider"], rule, engine):
+                    continue
+                config.update(effective_engine=engine, rule=rule)
+                row.update(state="running", engine=engine, started_at=datetime.now(timezone.utc).isoformat())
                 self._save_queue(conn, owner, request_id, payload)
-                return "dispatch", dict(config)
+                return "dispatch", config
             if changed:
                 self._save_queue(conn, owner, request_id, payload)
-            if any(r["state"] == "running" for r in queue):
+            if any(r["state"] in ("running", "queued") for r in queue):
                 return "waiting", None
             summary = update_queue.summarize(queue, payload["update_scope"])
             if not self.finish_run(owner, run_id, summary["result"], summary, claim_token=token, connection=conn):
@@ -2334,9 +2536,11 @@ class Repository:
                 compact_summary["failed_config_ids"] = sorted(
                     {
                         entry["journal_config_id"]
-                        for entry in summary["journal_results"]
+                        for group in (summary["journal_results"], summary.get("paused_results"))
+                        if isinstance(group, list)
+                        for entry in group
                         if isinstance(entry, dict)
-                        and entry.get("success") is False
+                        and (entry.get("success") is False or entry.get("state") == "paused")
                         and type(entry.get("journal_config_id")) is int
                         and entry["journal_config_id"] in owned
                     }
@@ -2378,18 +2582,91 @@ class Repository:
             and acknowledgements[item["original_id"]] != (item.get("status") or "", item.get("detailed_status") or "")
         }
 
-    def email_items(self, owner_user_id: int, scope: str = "all") -> list[dict]:
+    def email_items(self, owner_user_id: int, scope: str = "all", *, connection=None) -> list[dict]:
         require_owner(owner_user_id)
         if scope not in {"all", "starred", "working"}:
             raise ValueError("invalid manuscript scope")
         hidden = self.effectively_hidden_ids(owner_user_id)
-        items = [item for item in self._latest_submission_rows(owner_user_id) if item["original_id"] not in hidden]
+        items = [
+            item
+            for item in self._latest_submission_rows(owner_user_id, connection=connection)
+            if item["original_id"] not in hidden
+        ]
         if scope == "starred":
             stars = self.starred_ids(owner_user_id)
             items = [item for item in items if item["original_id"] in stars]
         elif scope == "working":
             items = [item for item in items if item.get("status") in {"Under Review", "Revision"}]
         return items
+
+    def digest_transitions(self, owner: int, items: list[dict]) -> dict:
+        """Look back from each selected snapshot, not from a later query or the last email."""
+        require_owner(owner)
+        transitions = {}
+        if not items:
+            return transitions
+        with self.connection() as conn:
+            conn.execute("BEGIN")
+            for item in items:
+                key = item["original_id"]
+                version = item["version_number"]
+                observed = item["recorded_at"]
+                previous = None
+                rows = conn.execute(
+                    """SELECT version_number,manuscript_id,status,detailed_status,editor,status_text,recorded_at
+                       FROM manuscript_records
+                       WHERE owner_user_id=? AND original_id=? AND journal_config_id=? AND provider=?
+                         AND version_number<=? AND id<?
+                       ORDER BY version_number DESC,id DESC""",
+                    (owner, key, item["journal_config_id"], item["provider"], version, item["id"]),
+                )
+                for row in rows:
+                    pair = status_pair(row["status"], row["detailed_status"])
+                    if (
+                        row["version_number"] != version
+                        or row["manuscript_id"] != item["manuscript_id"]
+                        or pair != (item["status"], item["detailed_status"])
+                    ):
+                        previous = dict(row, status=pair[0], detailed_status=pair[1])
+                        break
+                    observed = row["recorded_at"]
+                transitions[key] = {"previous": previous, "observed": observed}
+        return transitions
+
+    @staticmethod
+    def save_digest_state(conn, owner, job_id, items):
+        conn.executemany(
+            """INSERT INTO automation_email_manuscript_state(owner_user_id,job_id,original_id,state_fingerprint)
+               VALUES(?,?,?,?) ON CONFLICT(owner_user_id,job_id,original_id) DO UPDATE SET
+               state_fingerprint=excluded.state_fingerprint,updated_at=CURRENT_TIMESTAMP
+               WHERE state_fingerprint<>excluded.state_fingerprint""",
+            [(require_owner(owner), job_id, item["original_id"], digest_fingerprint(item)) for item in items],
+        )
+
+    def digest_changes(self, owner, job_id, items):
+        # Require BOTH a new state for this job and an unread state on the desk.
+        # Advance read/skipped baselines too (A -> read B -> unread A); never
+        # advance a pending notification until SMTP succeeds.
+        send, silent = [], []
+        with self.connection(immediate=True) as conn:
+            unread = self.changed_status_ids(owner, items, connection=conn)
+            prior = dict(
+                conn.execute(
+                    "SELECT original_id,state_fingerprint FROM automation_email_manuscript_state WHERE owner_user_id=? AND job_id=?",
+                    (require_owner(owner), job_id),
+                )
+            )
+            for item in items:
+                key = item["original_id"]
+                expected = prior.get(key)
+                if expected == digest_fingerprint(item):
+                    continue
+                if key not in unread or _matches_digest(conn, owner, item, expected):
+                    silent.append(item)
+                else:
+                    send.append(item)
+            self.save_digest_state(conn, owner, job_id, silent)
+        return send
 
     def create_email_delivery(
         self,
@@ -2414,7 +2691,7 @@ class Repository:
             for item in items:
                 conn.execute(
                     "INSERT INTO automation_email_delivery_items(owner_user_id,delivery_id,original_id,delivered_fingerprint) VALUES(?,?,?,?)",
-                    (owner_user_id, delivery_id, item["original_id"], manuscript_fingerprint(item)),
+                    (owner_user_id, delivery_id, item["original_id"], digest_fingerprint(item)),
                 )
             if token_hash_value and expires_at:
                 conn.execute(
@@ -2461,7 +2738,7 @@ class Repository:
                        ORDER BY version_number DESC,id DESC LIMIT 1""",
                     (owner_user_id, item["original_id"]),
                 ).fetchone()
-                if not record or manuscript_fingerprint(dict(record)) != item["delivered_fingerprint"]:
+                if not record or not _matches_digest(conn, owner_user_id, dict(record), item["delivered_fingerprint"]):
                     skipped += 1
                     continue
                 conn.execute(
@@ -2477,6 +2754,35 @@ class Repository:
             )
             conn.commit()
             return {"acknowledged": acknowledged, "skipped_newer": skipped}
+
+
+def digest_fingerprint(record: dict[str, Any]) -> str:
+    # Match the desk's state rather than browser-specific DOM text. Retain
+    # version and submission identity so an old link cannot acknowledge a revision.
+    return "v2:" + manuscript_fingerprint(dict(record, status_text=""))
+
+
+def _matches_digest(conn, owner, record, expected):
+    if not expected:
+        return False
+    if expected.startswith("v2:"):
+        return expected == digest_fingerprint(record)
+    # Legacy hashes include raw status text. Try only this owner's observed
+    # variants for the same submission; all other fields must still match.
+    if expected == manuscript_fingerprint(record):
+        return True
+    variants = conn.execute(
+        """SELECT DISTINCT status_text FROM manuscript_records
+           WHERE owner_user_id=? AND original_id=? AND version_number=? AND journal_config_id=? AND manuscript_id=?""",
+        (
+            require_owner(owner),
+            record["original_id"],
+            record["version_number"],
+            record["journal_config_id"],
+            record["manuscript_id"],
+        ),
+    )
+    return any(manuscript_fingerprint(dict(record, status_text=row[0])) == expected for row in variants)
 
 
 def manuscript_fingerprint(record: dict[str, Any]) -> str:

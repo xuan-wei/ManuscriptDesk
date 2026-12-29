@@ -85,3 +85,33 @@
     return origFetch.call(this, input, init);
   };
 })();
+
+// The initial count is rendered with the page. Recheck only while visible;
+// never replace a known count with zero because of a network error.
+(() => {
+  const badge = document.querySelector('[data-nav-new-count]');
+  if (!badge) return;
+  const menu = document.querySelector('[data-sidebar-open]');
+  let generation = 0;
+  async function refresh() {
+    if (document.hidden) return;
+    const current = ++generation;
+    try {
+      const response = await fetch('/api/navigation/changes', { cache: 'no-store' });
+      if (!response.ok && ![401, 403].includes(response.status)) return;
+      const { count } = response.ok ? await response.json() : { count: 0 };
+      if (current !== generation || !Number.isSafeInteger(count) || count < 0) return;
+      const label = count ? `${count} 项待确认` : '';
+      if (badge.title === label) return;
+      badge.textContent = count > 99 ? '99+' : count || '';
+      badge.hidden = !count;
+      badge.title = label;
+      menu.toggleAttribute('data-has-changes', count > 0);
+      menu.setAttribute('aria-label', count ? `打开导航菜单，${label}` : '打开导航菜单');
+    } catch (_) { /* Keep the last known value until the next check. */ }
+  }
+  window.setInterval(refresh, 30000);
+  document.addEventListener('visibilitychange', refresh);
+  document.addEventListener('desk:update-finished', refresh);
+  window.addEventListener('pageshow', (event) => { if (event.persisted) refresh(); });
+})();

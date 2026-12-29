@@ -71,10 +71,10 @@ COMPOSE = """services:
       - ./data/secrets/bootstrap/initial-admin-password:/run/manuscript-desk-bootstrap/initial-admin-password:ro
     ports:
       - "${{MANUSCRIPT_DESK_LISTEN_ADDRESS:-127.0.0.1}}:${{MANUSCRIPT_DESK_PORT:-8008}}:8008"
-    shm_size: 2gb
+    shm_size: 4gb
     read_only: true
     tmpfs:
-      - /tmp:size=512m,mode=1777
+      - /tmp:size=2048m,mode=1777
     cap_drop: ["ALL"]
     security_opt: ["no-new-privileges:true"]
     logging:
@@ -94,6 +94,7 @@ MANUSCRIPT_DESK_COOKIE_SECURE={cookie_secure}
 MANUSCRIPT_DESK_CREATE_EMPTY_DB=1
 MANUSCRIPT_DESK_INITIAL_ADMIN_USERNAME={admin_username}
 MANUSCRIPT_DESK_INITIAL_ADMIN_EMAIL={admin_email}
+MANUSCRIPT_DESK_MAX_BROWSER_WORKERS=12
 MANUSCRIPT_DESK_SHORTCUT_WAIT_SECONDS=110
 MANUSCRIPT_DESK_SHORTCUT_POLL_SECONDS=0.5
 MANUSCRIPT_DESK_SHORTCUT_CONTINUATION_TTL_SECONDS=10800
