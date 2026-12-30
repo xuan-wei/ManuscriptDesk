@@ -167,6 +167,7 @@ class JournalTrackResult:
     journal_config_id: int | None
     success: bool
     manuscripts: list[dict] = field(default_factory=list)
+    outcome: str = ""
     error_code: str = ""
     error_message: str = ""
     diagnostic_code: str = ""
@@ -185,6 +186,7 @@ class JournalTrackResult:
             "success": self.success,
             "manuscripts": self.manuscripts,
             "manuscripts_found": self.manuscripts_found,
+            "outcome": self.outcome,
             "error_code": self.error_code,
             "error_message": self.error_message,
             "diagnostic_code": self.diagnostic_code,

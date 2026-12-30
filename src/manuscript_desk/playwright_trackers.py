@@ -82,12 +82,14 @@ class Navigation:
 
     async def fetch(self, config, credentials):
         self.stage = "login_page"
+        self.verified_empty = False
         submitted = False
         try:
             await self.login(config["journal_url"], credentials)
             submitted = True
             rows = await self.collect(config)
             self.check()
+            self.verified_empty = not rows
             return rows
         except PlaywrightTimeout:
             if self.page.url not in ("about:blank", "chrome-error://chromewebdata/"):
@@ -503,6 +505,7 @@ class PooledTracker:
             finally:
                 self.stage = getattr(tracker, "stage", "")
                 self.primary_snapshots = getattr(tracker, "primary_snapshots", [])
+                self.verified_empty = getattr(tracker, "verified_empty", False)
 
         return self.pool.run(operation, headless=self.headless)
 

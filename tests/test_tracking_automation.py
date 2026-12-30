@@ -1275,6 +1275,55 @@ def test_empty_provider_result_is_failure_not_success(tmp_path, include_good):
     assert dict(log) == {"success": 0, "error_message": "empty_result_anomaly"}
 
 
+def test_verified_empty_succeeds_only_without_existing_records(tmp_path):
+    repo, secrets, alice, _ = setup(tmp_path)
+    fresh = config(repo, secrets, alice, "Fresh Empty Journal", provider="editorial_manager")
+    prior = config(repo, secrets, alice, "Previously Populated Journal", provider="editorial_manager")
+    repo.save_manuscript(alice, prior, {"original_id": "OLD", "manuscript_id": "OLD", "title": "Preserved"})
+
+    class VerifiedEmptyProvider(FakeProvider):
+        def fetch(self, cfg, credentials):
+            self.verified_empty = True
+            return []
+
+    service = TrackingService(repo, secrets, provider_factory=lambda *_: VerifiedEmptyProvider())
+    fresh_only = service.track_journals(
+        TenantRunContext(alice, alice), [repo.journal_configs_by_ids(alice, [fresh])[0]]
+    )
+    assert fresh_only["success"] is True
+    assert fresh_only["result"] == "no_changes"
+    assert fresh_only["successful_journals"] == 1
+    assert fresh_only["failed_journals"] == 0
+    with repo.connection() as conn:
+        fresh_log = conn.execute(
+            "SELECT success,manuscripts_found,error_message FROM query_logs WHERE journal_config_id=?", (fresh,)
+        ).fetchone()
+    assert dict(fresh_log) == {"success": 1, "manuscripts_found": 0, "error_message": ""}
+
+    prior_only = service.track_journals(
+        TenantRunContext(alice, alice), [repo.journal_configs_by_ids(alice, [prior])[0]]
+    )
+    assert prior_only["success"] is False
+    assert prior_only["result"] == "failed"
+    assert prior_only["error"] == "empty_result_anomaly"
+    assert any(row["original_id"] == "OLD" for row in repo.latest_manuscripts(alice))
+
+
+def test_unverified_empty_still_fails_even_without_existing_records(tmp_path):
+    repo, secrets, alice, _ = setup(tmp_path)
+    fresh = config(repo, secrets, alice, "Fresh Unverified Journal")
+
+    class UnverifiedEmptyProvider(FakeProvider):
+        def fetch(self, cfg, credentials):
+            return []
+
+    summary = TrackingService(repo, secrets, provider_factory=lambda *_: UnverifiedEmptyProvider()).track_journals(
+        TenantRunContext(alice, alice), [repo.journal_configs_by_ids(alice, [fresh])[0]]
+    )
+    assert summary["success"] is False
+    assert summary["error"] == "empty_result_anomaly"
+
+
 def test_config_deleted_during_tracking_does_not_discard_other_results(tmp_path, caplog):
     repo, secrets, alice, _ = setup(tmp_path)
     deleted = config(repo, secrets, alice, "Deleted Journal")

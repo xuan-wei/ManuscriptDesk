@@ -198,13 +198,22 @@ class TrackingService:
             try:
                 tracker = self._provider(provider, config["effective_engine"], headless)
                 manuscripts = unique_manuscript_snapshots(tracker.fetch(safe, credentials), provider=provider)
+                verified_empty = not manuscripts and bool(getattr(tracker, "verified_empty", False))
+                has_existing = (
+                    verified_empty
+                    and safe.get("id") is not None
+                    and self.repository.has_journal_manuscripts(context.owner_user_id, int(safe["id"]))
+                )
+                ok = bool(manuscripts) or (verified_empty and not has_existing)
+                outcome = "complete" if manuscripts else ("verified_empty" if ok else "anomalous_empty")
                 return JournalTrackResult(
                     safe.get("journal_name") or "",
                     provider,
                     safe.get("id"),
-                    bool(manuscripts),
+                    ok,
                     manuscripts,
-                    error_code="" if manuscripts else TrackingErrorCode.EMPTY_RESULT_ANOMALY.value,
+                    outcome=outcome,
+                    error_code="" if ok else TrackingErrorCode.EMPTY_RESULT_ANOMALY.value,
                     retry_count=attempt,
                     elapsed_seconds=time.monotonic() - started,
                 ).to_dict()

@@ -841,6 +841,7 @@ class ScholarOneTracker:
     def fetch(self, config: dict, credentials) -> list[dict]:
         """Fetch one ScholarOne journal without writing to SQLite."""
         self.primary_snapshots = []
+        self.verified_empty = False
         self.stage = "login_page"
         if not self.login_to_journal(config["journal_url"], credentials.username, credentials.password):
             raise ProviderLoginError()
@@ -857,7 +858,9 @@ class ScholarOneTracker:
         coauthors = self.get_manuscripts_submitted_by_coauthors()
         snapshots = self.primary_snapshots + [scholarone_snapshot(config, m, "coauthor") for m in coauthors]
         self.stage = "finalize"
-        return unique_manuscript_snapshots(snapshots)
+        result = unique_manuscript_snapshots(snapshots)
+        self.verified_empty = not result
+        return result
 
     def close(self):
         """关闭浏览器"""

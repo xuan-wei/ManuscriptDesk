@@ -320,6 +320,7 @@ class EditorialManagerTracker:
         return snapshots
 
     def fetch(self, config: dict, credentials) -> list[dict]:
+        self.verified_empty = False
         self.login(config["journal_url"], credentials.username, credentials.password)
         self.stage = ""
         collected = {}
@@ -353,7 +354,9 @@ class EditorialManagerTracker:
                     collected[snapshot.manuscript_id] = snapshot
                     priority_by_id[snapshot.manuscript_id] = priority
 
-        return [snapshot.to_dict() for snapshot in collected.values()]
+        rows = [snapshot.to_dict() for snapshot in collected.values()]
+        self.verified_empty = not rows
+        return rows
 
     def close(self) -> None:
         if self.driver:

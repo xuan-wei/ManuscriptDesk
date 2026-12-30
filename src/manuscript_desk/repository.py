@@ -418,6 +418,16 @@ class Repository:
             )
             return tagged_rows(rows)
 
+    def has_journal_manuscripts(self, owner_user_id: int, journal_config_id: int) -> bool:
+        """Return whether any manuscript record has ever been stored for this journal config."""
+        require_owner(owner_user_id)
+        with self.connection() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM manuscript_records WHERE owner_user_id=? AND journal_config_id=? LIMIT 1",
+                (owner_user_id, journal_config_id),
+            ).fetchone()
+        return row is not None
+
     def list_journal_configs_for_browser(self, owner_user_id: int, enabled_only: bool = False) -> list[dict]:
         """Return only fields safe and useful in tenant browser responses."""
         require_owner(owner_user_id)
