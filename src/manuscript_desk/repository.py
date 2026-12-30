@@ -408,7 +408,7 @@ class Repository:
                        SELECT journal_config_id, MAX(id) AS log_id FROM query_logs
                        WHERE owner_user_id=? GROUP BY journal_config_id
                    )
-                   SELECT j.id,j.journal_name,j.short_name,j.provider,j.enabled,j.tags_json,
+                   SELECT j.id,j.journal_name,j.short_name,j.journal_url,j.provider,j.enabled,j.tags_json,
                           q.query_time,q.success,q.manuscripts_found
                    FROM journal_configs j
                    LEFT JOIN latest ON latest.journal_config_id=j.id

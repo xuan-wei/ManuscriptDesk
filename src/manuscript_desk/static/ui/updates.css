@@ -100,6 +100,30 @@
   color: var(--app-primary);
   margin-right: 6px;
 }
+.updates a.journal-link {
+  color: inherit;
+  text-decoration: none;
+}
+.updates a.journal-link:hover,
+.updates a.journal-link:focus-visible {
+  color: var(--app-primary);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.journal-name .journal-link-icon {
+  display: inline-block;
+  margin-left: 5px;
+  margin-right: 0;
+  color: var(--app-muted);
+  font-size: 12px;
+  font-weight: 500;
+  opacity: 0.72;
+}
+.updates a.journal-link:hover .journal-link-icon,
+.updates a.journal-link:focus-visible .journal-link-icon {
+  color: var(--app-primary);
+  opacity: 1;
+}
 .journal-list small {
   display: block;
   color: var(--app-muted);

@@ -1021,6 +1021,7 @@ def test_update_workspace_scopes_and_query_history(tmp_path):
     assert page.select_one(f'button[data-journal="{disabled}"]').has_attr("disabled")
     assert "查询失败" in page.select_one(f'button[data-journal="{active}"]').parent.text
     assert len(page.select('[data-scope="journal"]')) == 4
+    assert not page.select("a.journal-link")
     assert client.post("/api/update", json={"update_scope": "working"}).status_code == 403
     headers = {"X-CSRF-Token": session_csrf(client)}
 
@@ -1048,6 +1049,52 @@ def test_update_workspace_scopes_and_query_history(tmp_path):
     repo.toggle_star(owner, "C")
     assert start("starred").status_code == 409
     assert repo.active_update_request(owner) is None
+
+
+def test_updates_page_renders_safe_journal_login_links(tmp_path):
+    repo, _, _, app = build(tmp_path)
+    owner = add_user(repo, "alice@example.test")
+    repo.create_journal_config(
+        owner,
+        {
+            "journal_name": "Management Science",
+            "short_name": "MS",
+            "journal_url": "http://MC.ManuscriptCentral.com/ms",
+            "username": "alice",
+            "provider": "scholarone",
+        },
+    )
+    repo.create_journal_config(
+        owner,
+        {
+            "journal_name": "Decision Support Systems",
+            "short_name": "DSS",
+            "journal_url": "https://www.editorialmanager.com/dss/",
+            "username": "alice",
+            "provider": "editorial_manager",
+        },
+    )
+    repo.create_journal_config(
+        owner,
+        {
+            "journal_name": "Unsafe Journal",
+            "journal_url": "javascript:alert(1)",
+            "username": "alice",
+            "provider": "scholarone",
+        },
+    )
+    client = TestClient(app)
+    html_login(client, "alice@example.test")
+    page = BeautifulSoup(client.get("/updates").text, "html.parser")
+    links = {a["href"]: a for a in page.select("a.journal-link")}
+    assert set(links) == {
+        "https://mc.manuscriptcentral.com/ms",
+        "https://www.editorialmanager.com/dss/",
+    }
+    for href, link in links.items():
+        assert link.get("target") == "_blank"
+        assert set(link.get("rel") or []) == {"noopener", "noreferrer"}
+    assert "Unsafe Journal" in page.text
 
 
 def test_manual_journal_update_is_scoped_and_tenant_safe(tmp_path):

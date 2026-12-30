@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% from "_macros.html" import icon, tag_filter %}
 {% block title %}期刊更新 · Manuscript Desk{% endblock %}
-{% block head %}<link rel="stylesheet" href="/static/ui/updates.css?v=tags1">{% endblock %}
+{% block head %}<link rel="stylesheet" href="/static/ui/updates.css?v=link1">{% endblock %}
 {% block page_title %}期刊更新{% endblock %}
 {% block page_description %}<p>更新中可继续加刊，本轮自动去重。</p>{% endblock %}
 {% block page_actions %}<a class="app-button app-button-secondary" href="/?view=changed">查看有新状态的稿件</a>{% endblock %}
@@ -49,7 +49,11 @@
     <li data-config="{{ j.id }}" data-provider="{{ j.provider }}" data-tags='{{ j.tags | tojson }}' data-working="{{ 1 if j.id in working else 0 }}" data-starred="{{ 1 if j.id in starred else 0 }}">
       <input type="checkbox" aria-label="选择 {{ j.journal_name }}" value="{{ j.id }}" {% if not j.enabled %}disabled{% endif %}>
       <div class="journal-name">
+        {% if j.login_url %}
+        <strong><a class="journal-link" href="{{ j.login_url }}" target="_blank" rel="noopener noreferrer" title="打开 {{ j.journal_name }} 登录页">{% if j.short_name %}<span>{{ j.short_name }}</span> {% endif %}{{ j.journal_name }}<span class="journal-link-icon" aria-hidden="true">↗</span></a></strong>
+        {% else %}
         <strong>{% if j.short_name %}<span>{{ j.short_name }}</span> {% endif %}{{ j.journal_name }}</strong>
+        {% endif %}
         {% for tag in j.tags %}<span class="update-tag">{{ tag }}</span>{% endfor %}
         <small>{{ update.providers[j.provider].name }}{% if not j.enabled %} · 已停用{% endif %}{% if j.id in working %} · 进行中{% endif %}{% if j.id in starred %} · ★ 标星{% endif %}</small>
       </div>

@@ -43,7 +43,7 @@ from .accounts import AccountService, InvitationConflict
 from .automation_summaries import STAGE_LABELS, safe_stage
 from .browser_engines import ENGINES, MAX_GAP, MAX_PARALLEL, PROVIDERS, validate_choice
 from .captcha import CaptchaService
-from .provider_origins import get_provider_origin, normalize_provider_url
+from .provider_origins import get_provider_origin, normalize_provider_url, safe_provider_login_url
 from .repository import Repository, journal_tags
 from .schema import assert_schema
 from .security import (
@@ -1703,6 +1703,8 @@ def install_ui(
             return redirect("/admin/users")
         owner = session["user_id"]
         journals = repository.journal_update_rows(owner)
+        for journal in journals:
+            journal["login_url"] = safe_provider_login_url(journal.get("provider"), journal.get("journal_url"))
         working = repository.working_update_target(owner)["enabled_journal_config_ids"]
         starred = repository.starred_update_target(owner)["enabled_journal_config_ids"]
         return render(

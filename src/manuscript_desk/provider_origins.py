@@ -86,6 +86,19 @@ def canonicalize_legacy_scholarone_url(value: str) -> str:
     return get_provider_origin("scholarone").normalize_url(urlunsplit(parsed))
 
 
+def safe_provider_login_url(provider: object, value: object) -> str | None:
+    """Return a validated HTTPS login URL for UI external links, or None if invalid."""
+
+    if not isinstance(provider, str) or not isinstance(value, str):
+        return None
+    try:
+        if provider == "scholarone":
+            return canonicalize_legacy_scholarone_url(value)
+        return normalize_provider_url(provider, value)
+    except ProviderValidationError:
+        return None
+
+
 class UnsafeNavigationError(SafeTrackingError):
     """Safe public error raised after an unexpected provider redirect."""
 

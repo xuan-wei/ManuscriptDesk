@@ -7,6 +7,7 @@ from manuscript_desk.provider_origins import (
     canonicalize_legacy_scholarone_url,
     get_provider_origin,
     normalize_provider_url,
+    safe_provider_login_url,
 )
 
 
@@ -87,3 +88,19 @@ def test_navigation_checks_origin_before_credentials():
     navigation = SafeProviderNavigation(RedirectingDriver("https://lookalike.example.test/login"), "scholarone")
     with pytest.raises(UnsafeNavigationError):
         navigation.before_credentials()
+
+
+@pytest.mark.parametrize(
+    ("provider", "value", "expected"),
+    [
+        ("scholarone", "http://MC.ManuscriptCentral.com/ms", "https://mc.manuscriptcentral.com/ms"),
+        ("scholarone", "https://mc.manuscriptcentral.com/isr", "https://mc.manuscriptcentral.com/isr"),
+        ("editorial_manager", "https://www.editorialmanager.com/dss/", "https://www.editorialmanager.com/dss/"),
+        ("scholarone", "javascript:alert(1)", None),
+        ("editorial_manager", "https://evil.example.test/dss", None),
+        ("scholarone", "", None),
+        (None, "https://mc.manuscriptcentral.com/ms", None),
+    ],
+)
+def test_safe_provider_login_url(provider, value, expected):
+    assert safe_provider_login_url(provider, value) == expected
