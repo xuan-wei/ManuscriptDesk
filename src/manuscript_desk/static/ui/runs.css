@@ -82,6 +82,12 @@
 .run-summary > span {
   font-weight: 600;
 }
+.run-start .run-ago {
+  display: block;
+  margin-top: 2px;
+  font-size: 12px;
+  color: #616867;
+}
 .run-meta,
 .run-summary small {
   margin-top: 4px;
@@ -175,6 +181,10 @@
     grid-column: 1/-1;
     color: #616867;
     font-size: 13px;
+  }
+  .run-table .run-start .run-ago {
+    display: inline;
+    margin: 0 0 0 6px;
   }
   .run-table td:nth-child(4) {
     grid-area: 1/3;

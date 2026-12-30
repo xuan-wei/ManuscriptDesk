@@ -34,17 +34,9 @@
     generation = 0,
     lastId,
     active = panel.dataset.active === 'true';
-  const dateFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' });
+  const timeHelper = window.ManuscriptDeskTime;
   function formatDates() {
-    panel.querySelectorAll('time[data-utc]').forEach((el) => {
-      const iso = el.dataset.utc.replace(' ', 'T');
-      const date = new Date(/(?:[+-]\d\d:\d\d|Z)$/.test(iso) ? iso : iso + 'Z');
-      if (!Number.isNaN(date.valueOf())) {
-        el.dateTime = date.toISOString();
-        el.textContent = dateFormat.format(date);
-        el.title = date.toLocaleString();
-      }
-    });
+    timeHelper?.formatUtcNodes(panel);
   }
   function syncSelection() {
     if (!all) return;
@@ -133,11 +125,15 @@
     active = status.active;
     lastId = status.request_id;
     panel.dataset.active = String(active);
+    formatDates();
     const label = active ? '本轮' : lastId ? '最近一轮' : '队列空闲';
     const progress = status.running > status.max_workers
       ? `运行中 ${status.running} 刊，待降至 ${status.max_workers} 刊`
       : `并行 ${status.running} / ${status.max_workers}`;
-    panel.querySelector('#queue-state').textContent = `${label} · ${progress}`;
+    const lastRel = !active && lastId && status.finished_at
+      ? timeHelper?.formatRelative(status.finished_at, Date.now(), 'past')
+      : '';
+    panel.querySelector('#queue-state').textContent = `${label} · ${progress}${lastRel ? `（${lastRel}）` : ''}`;
     const byProvider = new Map(rows.map((row) => [Number(row.dataset.config), row.dataset.provider]));
     const items = new Map(status.journals.map((j) => [j.journal_config_id, j]));
     const detail = panel.querySelector('#queue-detail');

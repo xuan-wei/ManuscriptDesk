@@ -64,7 +64,7 @@ function jobCard(job) {
   return `<article class="job-card"${active ? ' aria-busy="true"' : ''}>
     <div><div class="job-title">${esc(job.name)}</div><div class="job-meta"><code>${esc(job.cron_expression)}</code> · ${esc(job.timezone)}</div></div>
     ${recipients}
-    <div><span class="badge ${statusClass}">${esc(currentStatus)}</span><div class="job-meta">下次：${esc(job.enabled ? job.next_run_time || '未安排' : '未安排')}</div></div>
+    <div><span class="badge ${statusClass}">${esc(currentStatus)}</span><div class="job-meta">下次：${esc(job.enabled ? job.next_run_time || '未安排' : '未安排')}${job.enabled && job.next_run_iso && window.ManuscriptDeskTime ? ` (${esc(window.ManuscriptDeskTime.formatRelative(job.next_run_iso, Date.now(), 'future'))})` : ''}</div></div>
     <div class="job-actions">
       <button class="button button-quiet" data-action="run" data-id="${job.id}" ${active && job.kind === 'email' ? 'disabled aria-busy="true"' : ''}>${active ? (job.kind === 'update' ? '补齐全部期刊' : esc(activeLabel(job))) : '立即运行'}</button>
       <button class="button button-quiet" data-action="edit" data-id="${job.id}">编辑</button>
@@ -123,7 +123,16 @@ function renderSmtpState(smtp) {
   const system = smtp.system || {};
   $('#system-smtp-status').textContent = system.message || '系统发送通道状态未知';
   $('#system-smtp-status').className = `smtp-source-status ${system.health || ''}`;
-  $('#system-smtp-tested-at').textContent = system.tested_at ? `最近测试：${system.tested_at}` : '';
+  const testedEl = $('#system-smtp-tested-at');
+  if (system.tested_at && window.ManuscriptDeskTime) {
+    const t = window.ManuscriptDeskTime;
+    const formatted = t.formatLocal(system.tested_at);
+    const rel = t.formatRelative(system.tested_at, Date.now(), 'past');
+    testedEl.textContent = formatted ? `最近测试：${formatted}${rel ? ` (${rel})` : ''}` : `最近测试：${system.tested_at}`;
+    testedEl.title = system.tested_at;
+  } else {
+    testedEl.textContent = system.tested_at ? `最近测试：${system.tested_at}` : '';
+  }
   const systemRadio = document.querySelector('input[name="smtp_source"][value="system"]');
   systemRadio.disabled = !system.selectable && smtp.source !== 'system';
   $('#system-smtp-card').classList.toggle('is-disabled', systemRadio.disabled);

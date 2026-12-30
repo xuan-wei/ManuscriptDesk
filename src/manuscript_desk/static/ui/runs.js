@@ -12,7 +12,9 @@
     minute: '2-digit',
     second: '2-digit',
   });
+  const timeHelper = window.ManuscriptDeskTime;
   function parseUtc(value) {
+    if (timeHelper) return timeHelper.parseUtc(value) || new Date(NaN);
     const iso = String(value).replace(' ', 'T');
     return new Date(/(?:Z|[+-]\d\d:\d\d)$/.test(iso) ? iso : iso + 'Z');
   }
@@ -213,11 +215,12 @@
       : '';
     const more = Number(summary.failed_journals || 0) - lines.length;
     const extra = more > 0 ? `<small>另有 ${more} 个失败期刊未列出</small>` : '';
+    const startAgo = timeHelper ? timeHelper.formatRelative(run.started_at, Date.now(), 'past') : '';
     return `<tr><td class="run-task">${esc(run.job_name)}</td><td>${esc(
       run.kind === 'email' ? '邮件' : '更新',
     )}</td><td class="run-start">${esc(
       formatClock(run.started_at) || run.started_at,
-    )}</td><td><span class="badge ${statusClass}">${esc(label)}</span></td><td class="run-summary"><span>${esc(
+    )}${startAgo ? `<small class="run-ago">(${esc(startAgo)})</small>` : ''}</td><td><span class="badge ${statusClass}">${esc(label)}</span></td><td class="run-summary"><span>${esc(
       summaryText(run),
     )}</span>${metaHtml}${detailHtml}${extra}${engines}${retry}</td></tr>`;
   }

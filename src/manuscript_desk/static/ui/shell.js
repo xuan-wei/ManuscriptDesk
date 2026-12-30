@@ -115,3 +115,63 @@
   document.addEventListener('desk:update-finished', refresh);
   window.addEventListener('pageshow', (event) => { if (event.persisted) refresh(); });
 })();
+
+(() => {
+  const shortFormatter = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' });
+  const secondsFormatter = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'medium' });
+
+  function parseUtc(value) {
+    if (!value) return null;
+    const text = String(value).trim();
+    if (!text) return null;
+    const iso = text.includes('T') ? text : text.replace(' ', 'T');
+    const parsed = new Date(/(?:Z|[+-]\d\d:\d\d)$/.test(iso) ? iso : `${iso}Z`);
+    return Number.isNaN(parsed.valueOf()) ? null : parsed;
+  }
+
+  function formatLocal(target, withSeconds = false) {
+    const date = target instanceof Date ? target : parseUtc(target);
+    if (!date) return '';
+    return (withSeconds ? secondsFormatter : shortFormatter).format(date);
+  }
+
+  function formatRelative(target, nowMs = Date.now(), mode = 'auto') {
+    const date = target instanceof Date ? target : parseUtc(target);
+    if (!date) return '';
+    const diffSeconds = Math.round((nowMs - date.getTime()) / 1000);
+    if (diffSeconds >= 0 && mode !== 'future') {
+      if (diffSeconds < 60) return '刚刚';
+      if (diffSeconds < 3600) return `${Math.floor(diffSeconds / 60)} 分钟前`;
+      if (diffSeconds < 86400) return `${Math.floor(diffSeconds / 3600)} 小时前`;
+      return `${Math.floor(diffSeconds / 86400)} 天前`;
+    }
+    if (diffSeconds < 0 && mode !== 'past') {
+      const ahead = Math.abs(diffSeconds);
+      if (ahead < 60) return '即将';
+      if (ahead < 3600) return `${Math.ceil(ahead / 60)} 分钟后`;
+      if (ahead < 86400) {
+        const hours = Math.floor(ahead / 3600);
+        const mins = Math.floor((ahead % 3600) / 60);
+        return mins >= 15 && hours < 6 ? `${hours} 小时 ${mins} 分后` : `${hours} 小时后`;
+      }
+      return `${Math.floor(ahead / 86400)} 天后`;
+    }
+    return '';
+  }
+
+  function formatUtcNodes(root = document) {
+    const nowMs = Date.now();
+    root.querySelectorAll('time[data-utc]').forEach((el) => {
+      const date = parseUtc(el.dataset.utc);
+      if (!date) return;
+      el.dateTime = date.toISOString();
+      const formatted = formatLocal(date, el.dataset.precision === 'seconds');
+      const rel = el.dataset.ago ? formatRelative(date, nowMs, el.dataset.ago) : '';
+      el.textContent = rel ? `${formatted} (${rel})` : formatted;
+      el.title = [date.toLocaleString(), rel].filter(Boolean).join(' · ');
+    });
+  }
+
+  window.ManuscriptDeskTime = { parseUtc, formatLocal, formatRelative, formatUtcNodes };
+  formatUtcNodes(document);
+})();

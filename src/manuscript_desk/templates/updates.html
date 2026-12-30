@@ -60,7 +60,7 @@
       <div class="journal-progress"></div>
       <div class="journal-result">
         {% if j.query_time %}
-        <small>上次查询 <time data-utc="{{ j.query_time }}">{{ j.query_time }} UTC</time></small>
+        <small>上次查询 <time data-utc="{{ j.query_time }}" data-ago="past">{{ j.query_time }} UTC</time></small>
         {% if j.success %}查到 {{ j.manuscripts_found }} 条记录{% elif j.manuscripts_found %}<span class="problem">查询不完整 · 已保存 {{ j.manuscripts_found }} 条</span>{% else %}<span class="problem">查询失败</span>{% endif %}
         {% else %}尚未查询{% endif %}
       </div>
@@ -72,4 +72,4 @@
   <footer>期刊查询成功不代表每篇稿件都已查到。快捷页的 Last Checked 只在查到该稿件时更新。<a href="/config">期刊配置</a></footer>
 </section>
 {% endblock %}
-{% block scripts %}<script src="/static/ui/updates.js?v=tags1" defer></script>{% endblock %}
+{% block scripts %}<script src="/static/ui/updates.js?v=time1" defer></script>{% endblock %}

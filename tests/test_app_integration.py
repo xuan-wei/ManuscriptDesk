@@ -1095,6 +1095,10 @@ def test_updates_page_renders_safe_journal_login_links(tmp_path):
         assert link.get("target") == "_blank"
         assert set(link.get("rel") or []) == {"noopener", "noreferrer"}
     assert "Unsafe Journal" in page.text
+    repo.persist_journal_result(owner, repo.list_journal_configs(owner)[0]["id"], {"outcome": "verified_empty"})
+    updated = BeautifulSoup(client.get("/updates").text, "html.parser")
+    time_el = updated.select_one(".journal-result time[data-utc]")
+    assert time_el is not None and time_el.get("data-ago") == "past"
 
 
 def test_manual_journal_update_is_scoped_and_tenant_safe(tmp_path):
@@ -1281,6 +1285,7 @@ def test_automation_jobs_owner_scoped_and_cron_preview(tmp_path):
     assert created.status_code == 200
     jobs = client.get("/api/automation/jobs").json()
     assert len(jobs["jobs"]) == 1 and jobs["jobs"][0]["recipients"] == ["alice@example.test"]
+    assert jobs["jobs"][0]["next_run_iso"]
     assert jobs["jobs"][0]["manuscript_scope"] == "working"
     stored_job = repo.get_automation_job(repo.get_user_by_email("alice@example.test")["id"], created.json()["id"])
     assert stored_job["payload"]["manuscript_scope"] == "working"

@@ -318,7 +318,7 @@ def _cron_field(expr: str, low: int, high: int) -> set[int]:
     return values
 
 
-def cron_next_runs(expression: str, tz_name: str, count: int = 5) -> list[str]:
+def _cron_next_datetimes(expression: str, tz_name: str, count: int = 5) -> list[datetime]:
     fields = str(expression).split()
     if len(fields) != 5:
         raise ValueError("cron expression must have 5 fields")
@@ -332,7 +332,7 @@ def cron_next_runs(expression: str, tz_name: str, count: int = 5) -> list[str]:
 
     zone = ZoneInfo(timezone_name)
     cursor = datetime.now(zone).replace(second=0, microsecond=0) + timedelta(minutes=1)
-    runs: list[str] = []
+    runs: list[datetime] = []
     guard = 0
     while len(runs) < count and guard < 527040:  # ~1 year of minutes
         guard += 1
@@ -343,9 +343,13 @@ def cron_next_runs(expression: str, tz_name: str, count: int = 5) -> list[str]:
             and cursor.day in doms
             and (cursor.weekday() + 1) % 7 in dows
         ):
-            runs.append(cursor.strftime("%Y-%m-%d %H:%M"))
+            runs.append(cursor)
         cursor += timedelta(minutes=1)
     return runs
+
+
+def cron_next_runs(expression: str, tz_name: str, count: int = 5) -> list[str]:
+    return [item.strftime("%Y-%m-%d %H:%M") for item in _cron_next_datetimes(expression, tz_name, count)]
 
 
 def _is_nav_active(request: Request, target: str) -> bool:
@@ -2365,8 +2369,12 @@ def install_ui(
                 (job["owner_user_id"], job["id"]),
             ).fetchone()
         next_run = ""
+        next_run_iso = ""
         try:
-            next_run = (cron_next_runs(job["cron_expression"], job["timezone"], 1) or [""])[0]
+            next_dt = (_cron_next_datetimes(job["cron_expression"], job["timezone"], 1) or [None])[0]
+            if next_dt is not None:
+                next_run = next_dt.strftime("%Y-%m-%d %H:%M")
+                next_run_iso = next_dt.isoformat()
         except Exception:
             next_run = "无法解析"
         active_request = active_update if job["kind"] == "update" else active_emails.get(job["id"])
@@ -2383,6 +2391,7 @@ def install_ui(
             "last_status": last["status"] if last else None,
             "active_request": active_request,
             "next_run_time": next_run,
+            "next_run_iso": next_run_iso,
         }
 
     @app.get("/api/automation/jobs")
